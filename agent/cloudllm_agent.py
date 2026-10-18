@@ -3,8 +3,9 @@
 The Mac app copies this file and a job description (job.json) to the VM over SSH and starts it in the Colab
 kernel with `colab exec`. The agent then
 
-  1. prepares the engine (Strata from a prebuilt engine zip, or vLLM in its own venv),
-  2. downloads the model from Hugging Face with several connections,
+  1. prepares the engine (Strata from a prebuilt engine zip, or vLLM in its own venv; Strata's MTP draft layer is
+     built while the model downloads),
+  2. downloads the model from Hugging Face with several connections (hashing the files Strata's setup would check),
   3. starts the OpenAI-compatible server on 127.0.0.1 (the Mac reaches it through an SSH port forward),
   4. writes its state to status.json every few seconds, and
   5. releases the VM when the server has been idle too long or the job has run out of time.
@@ -14,6 +15,7 @@ Only the standard library is used, so the file also imports on the Mac for the u
 """
 
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -37,6 +39,10 @@ STOP_FLAG = f"{WORK}/stop"
 STRATA_ROOT = "/content/Strata"
 STRATA_DATA = "/content/Strata-data"
 STRATA_REPO = "https://github.com/Niko1221/Strata.git"
+STRATA_MTP = f"{STRATA_DATA}/mtp"
+# setup.py checks these families' model files against pinned SHA-256s (FAMILIES[...]["sha256"]), reading them again
+# after the download (~5 minutes for Unsloth's 111 GB on a G4): the agent hashes them as they arrive instead
+STRATA_SHA256_FAMILIES = ("unsloth",)
 HF_ENDPOINT = "https://huggingface.co"
 USER_AGENT = "cloudllm-agent/1"
 
@@ -159,8 +165,9 @@ class Status:
 # ---------------------------------------------------------------------------------------------------- processes
 
 
-def run_logged(cmd, status, cwd=None, env=None, timeout=None, label=None):
-    """Run a command, stream its output into the agent log, and keep its last line as the status message."""
+def run_logged(cmd, status, cwd=None, env=None, timeout=None, label=None, show=True):
+    """Run a command, stream its output into the agent log, and keep its last line as the status message
+    (show=False: into the log only, for work that runs beside another step)."""
     label = label or os.path.basename(str(cmd[0]))
     status.log(f"$ {' '.join(str(c) for c in cmd)}")
     p = subprocess.Popen([str(c) for c in cmd], cwd=cwd, env=env, stdout=subprocess.PIPE,
@@ -179,7 +186,8 @@ def run_logged(cmd, status, cwd=None, env=None, timeout=None, label=None):
             line = raw.decode(errors="replace").rstrip()
             if line:
                 status.log(f"[{label}] {line}")
-                status.update(message=line[:300])
+                if show:
+                    status.update(message=line[:300])
         if timeout and now() - start > timeout:
             p.kill()
             raise AgentError(f"{label} took longer than {timeout // 60} minutes")
@@ -228,12 +236,18 @@ def hf_file_url(repo, revision, path):
 
 
 def hf_list_files(repo, revision, token=None):
-    """[(path, size)] of a repository at a revision."""
+    """[(path, size)] of a repository at a revision, and {path: sha256} of its LFS files."""
     url = f"{HF_ENDPOINT}/api/models/{repo}/revision/{revision}?blobs=true"
     req = urllib.request.Request(url, headers=hf_headers(token))
     with urllib.request.urlopen(req, timeout=60) as r:
-        info = json.load(r)
-    return [(s["rfilename"], int(s.get("size") or 0)) for s in info.get("siblings", [])]
+        return repo_files(json.load(r))
+
+
+def repo_files(info):
+    """hf_list_files' answer, from the Hub's model info."""
+    sibs = info.get("siblings", [])
+    return ([(s["rfilename"], int(s.get("size") or 0)) for s in sibs],
+            {s["rfilename"]: s["lfs"]["sha256"] for s in sibs if (s.get("lfs") or {}).get("sha256")})
 
 
 def select_files(listing, files=None, include=None, exclude=None):
@@ -269,17 +283,27 @@ def plan_chunks(files, chunk_size):
 
 
 class Downloader:
-    """Parallel HTTP range download of Hugging Face files into a folder, with progress for the status file."""
+    """Parallel HTTP range download of Hugging Face files into a folder, with progress for the status file.
+
+    sha256s ({path: hex}) names files to check while they download: a thread per file reads each byte back as soon
+    as everything before it has arrived (so it comes from the page cache, not the disk) and the file's SHA-256 is
+    known moments after its last chunk.  sources ({path: (url, offset)}) makes a file the byte range of another
+    one that starts at `offset` (Strata's MTP tensors inside the checkpoint's shards)."""
 
     def __init__(self, repo, revision, files, dest, token=None, connections=8, chunk_size=128 << 20,
-                 flatten=False, status=None, opener=None):
+                 flatten=False, status=None, opener=None, sha256s=None, sources=None):
         self.repo, self.revision, self.files, self.dest = repo, revision, files, dest
         self.token, self.connections, self.chunk_size, self.flatten = token, connections, chunk_size, flatten
         self.status = status
         self.opener = opener or urllib.request.urlopen
+        self.sha256s, self.sources = sha256s or {}, sources or {}
+        self.verified = {}                    # local path -> SHA-256, of the files in sha256s
         self.done_bytes = 0
         self.total_bytes = sum(size for _, size in files)
         self.lock = threading.Lock()
+        self.cv = threading.Condition()       # the chunk queue, finished chunks and errors
+        self.contiguous = {}                  # path -> bytes complete from its start
+        self.ahead = {}                       # path -> {start: end + 1} of finished chunks after that
         self.errors = []
 
     def local_path(self, path):
@@ -287,13 +311,15 @@ class Downloader:
 
     def _fetch(self, path, start, end, fd):
         """Write bytes start..end of `path` at their offsets; returns when the range is complete."""
+        url, base = self.sources.get(path) or (hf_file_url(self.repo, self.revision, path), 0)
         pos, attempt = start, 0
         while pos <= end:
-            headers = {**hf_headers(self.token), "Range": f"bytes={pos}-{end}"}
-            req = urllib.request.Request(hf_file_url(self.repo, self.revision, path), headers=headers)
+            headers = {**hf_headers(self.token), "Range": f"bytes={base + pos}-{base + end}"}
+            req = urllib.request.Request(url, headers=headers)
             try:
                 with self.opener(req, timeout=60) as r:
-                    if r.status != 206 and not (r.status == 200 and pos == 0 and end + 1 >= self._size(path)):
+                    whole = r.status == 200 and base == 0 and pos == 0 and end + 1 >= self._size(path)
+                    if r.status != 206 and not whole:
                         raise AgentError(f"{path}: the server ignored the byte range (HTTP {r.status})")
                     while pos <= end:
                         block = r.read(min(4 << 20, end - pos + 1))
@@ -315,6 +341,48 @@ class Downloader:
     def _size(self, path):
         return dict(self.files)[path]
 
+    def _fail(self, msg):
+        with self.cv:
+            self.errors.append(msg)
+            self.cv.notify_all()
+
+    def _finished(self, path, start, end):
+        """Bytes start..end of `path` are written: move its contiguous mark past them and what they join."""
+        with self.cv:
+            ahead = self.ahead.setdefault(path, {})
+            ahead[start] = end + 1
+            upto = self.contiguous.get(path, 0)
+            while upto in ahead:
+                upto = ahead.pop(upto)
+            self.contiguous[path] = upto
+            self.cv.notify_all()
+
+    def _hash(self, path, fd, size):
+        """SHA-256 of `path`, read back right behind the download."""
+        h, pos = hashlib.sha256(), 0
+        try:
+            while pos < size:
+                with self.cv:
+                    while self.contiguous.get(path, 0) <= pos and not self.errors:
+                        self.cv.wait()
+                    if self.errors:
+                        return
+                    upto = self.contiguous[path]
+                while pos < upto:
+                    block = os.pread(fd, min(16 << 20, upto - pos), pos)
+                    if not block:
+                        raise OSError(f"only {pos} of {size} bytes could be read back")
+                    h.update(block)
+                    pos += len(block)
+        except OSError as e:
+            self._fail(f"{path}: {e}")
+            return
+        if h.hexdigest() != self.sha256s[path]:
+            self._fail(f"{path}: SHA-256 {h.hexdigest()} is not the repository's {self.sha256s[path]}")
+            return
+        with self.cv:
+            self.verified[self.local_path(path)] = h.hexdigest()
+
     def run(self):
         os.makedirs(self.dest, exist_ok=True)
         fds = {}
@@ -325,11 +393,10 @@ class Downloader:
             os.ftruncate(fd, size)
             fds[path] = fd
         tasks = plan_chunks(self.files, self.chunk_size)
-        task_lock = threading.Lock()
 
         def worker():
             while True:
-                with task_lock:
+                with self.cv:
                     if not tasks or self.errors:
                         return
                     i, start, end = tasks.pop(0)
@@ -337,12 +404,14 @@ class Downloader:
                 try:
                     self._fetch(path, start, end, fds[path])
                 except Exception as e:      # noqa: BLE001 - reported through the status file
-                    with task_lock:
-                        self.errors.append(str(e))
+                    self._fail(str(e))
                     return
+                self._finished(path, start, end)
 
         threads = [threading.Thread(target=worker, daemon=True) for _ in range(max(1, self.connections))]
-        for t in threads:
+        hashers = [threading.Thread(target=self._hash, args=(path, fds[path], size), daemon=True)
+                   for path, size in self.files if path in self.sha256s]
+        for t in threads + hashers:
             t.start()
         last, last_bytes, rate = now(), 0, 0.0
         while any(t.is_alive() for t in threads):
@@ -360,6 +429,10 @@ class Downloader:
                                              "files_total": len(self.files)},
                                    message=f"{fmt_bytes(done)} / {fmt_bytes(self.total_bytes)} "
                                            f"({fmt_bytes(rate)}/s)")
+        if self.status and any(t.is_alive() for t in hashers):
+            self.status.update(message="checking the SHA-256 of the last chunks")
+        for t in hashers:
+            t.join()
         for fd in fds.values():
             os.close(fd)
         if self.errors:
@@ -375,10 +448,14 @@ class Downloader:
 # ---------------------------------------------------------------------------------------------------- engines
 
 
+def strata_options(job):
+    """The recipe's Strata settings with the chosen GPU's overrides."""
+    return {**job["strata"], **job.get("gpu_settings", {}).get("strata", {})}
+
+
 def strata_setup_args(job):
     """The arguments of Strata's one-time setup (installs the model, does not start it)."""
-    s, gpu = job["strata"], job.get("gpu_settings", {}).get("strata", {})
-    a = {**s, **gpu}
+    a = strata_options(job)
     args = ["setup.py", "--setup", "--yes", "--family", a["family"], "--model", a["model"],
             "--context", str(a.get("context", 32768)), "--vision", a.get("vision", "no"),
             "--data-dir", STRATA_DATA, "--host", "127.0.0.1", "--port", str(job["remote_port"]),
@@ -389,6 +466,93 @@ def strata_setup_args(job):
         args += ["--parallel", str(a["parallel"])]
     args += [str(x) for x in a.get("extra_args", [])]
     return args
+
+
+def strata_requirement_lines(text):
+    """requirements.txt's requirements as setup.py's pip step records them (.venv/.strata-pip.json)."""
+    return [line for line in (raw.split("#", 1)[0].strip() for raw in text.splitlines()) if line]
+
+
+def write_finish_marks(verified):
+    """setup.py's finish marks for files whose SHA-256 the download checked: <file>.done holding "sha256 <hex>",
+    which its verify_sha256 takes as the check already done."""
+    for path, sha in verified.items():
+        with open(f"{path}.done", "w", encoding="utf-8") as f:
+            f.write(f"sha256 {sha}")
+
+
+def mtp_prefill(inventory):
+    """([(file, size)], {file: (url, offset)}) for Downloader: Strata's MTP tensors from the byte ranges that
+    tools/mtp_fetch.py's inventory found in the checkpoint's shards, as the files its fetch keeps (<name>.bin)."""
+    files, sources = [], {}
+    for t in inventory["tensors"]:
+        name = f"{t['name']}.bin"
+        files.append((name, t["bytes"]))
+        sources[name] = (inventory["repo"] + t["shard"], t["start"])
+    return files, sources
+
+
+# Threaded variants of two Strata tool steps; the agent writes them to files and runs them with Strata's venv from
+# the Strata folder.  tools/mtp_fetch.py inventory:
+MTP_INVENTORY_THREADED = '''"""tools/mtp_fetch.py inventory, the shard headers read on threads (Cloud LLM agent).
+
+inventory() reads the safetensors header of every checkpoint shard that holds an MTP tensor, one after the other
+(two requests each, 28 shards: ~50 s).  Here mtp_fetch.shard_header reads them all at once, and inventory() then
+runs as Strata ships it, its shard_header answered from what was read.
+"""
+import json
+import os
+import sys
+from concurrent.futures import ThreadPoolExecutor
+
+sys.path.insert(0, os.path.join(os.getcwd(), "tools"))
+import mtp_fetch  # noqa: E402
+
+mtp_fetch.resolve_repo()
+index = json.loads(mtp_fetch.get(mtp_fetch.REPO + "model.safetensors.index.json"))["weight_map"]
+shards = sorted({shard for name, shard in index.items() if name.startswith("mtp.")})
+with ThreadPoolExecutor(16) as pool:
+    headers = dict(zip(shards, pool.map(mtp_fetch.shard_header, shards)))
+mtp_fetch.shard_header = headers.__getitem__
+mtp_fetch.inventory(sys.argv[sys.argv.index("--out") + 1])
+'''
+
+# tools/mtp_pack.py:
+MTP_PACK_THREADED = '''"""Strata's tools/mtp_pack.py with its Q2_0 quantizer on threads (from the Cloud LLM agent).
+
+mtp_pack.q2_0 quantizes every 64-value block on its own, so an expert's blocks are cut into row groups that threads
+quantize at once (numpy lets go of the GIL while it computes) and joined in order: the same bytes as one call.  The
+first expert of each tensor is compared with the serial quantizer's; a difference stops this with an error and the
+agent runs tools/mtp_pack.py itself.  Everything else is mtp_pack.main() as Strata ships it.
+"""
+import os
+import sys
+from concurrent.futures import ThreadPoolExecutor
+
+sys.path.insert(0, os.path.join(os.getcwd(), "tools"))
+import numpy as np  # noqa: E402
+import mtp_pack  # noqa: E402
+
+ROWS = 4096
+serial = mtp_pack.q2_0
+pool = ThreadPoolExecutor(min(8, os.cpu_count() or 1))
+checked = set()
+
+
+def q2_0(w):
+    x = w.reshape(-1, 64)
+    out = np.concatenate(list(pool.map(serial, [x[i:i + ROWS] for i in range(0, len(x), ROWS)])))
+    if w.shape not in checked:
+        if out.tobytes() != serial(w).tobytes():
+            sys.exit("the threaded Q2_0 quantizer does not match tools/mtp_pack.py's")
+        checked.add(w.shape)
+    return out
+
+
+mtp_pack.QUANT["q2_0"] = (q2_0, *mtp_pack.QUANT["q2_0"][1:])
+sys.argv[0] = mtp_pack.__file__
+sys.exit(mtp_pack.main())
+'''
 
 
 def vllm_serve_args(job, model_dir):
@@ -463,10 +627,14 @@ class Engine:
         except (urllib.error.URLError, OSError):
             return False
 
+    def wants_sha256(self):
+        """Whether the engine's setup checks the model files' SHA-256 (the download then hashes them)."""
+        return False
+
     def prepare(self):
         pass
 
-    def install(self, files):
+    def install(self, files, verified=None):
         pass
 
     def launch(self):
@@ -478,6 +646,14 @@ class Engine:
 
 class StrataEngine(Engine):
     name = "strata"
+
+    def __init__(self, job, status):
+        super().__init__(job, status)
+        self.mtp = None                      # the thread that builds the MTP draft layer during the download
+        self.mtp_cancel = threading.Event()
+
+    def wants_sha256(self):
+        return strata_options(self.job)["family"] in STRATA_SHA256_FAMILIES
 
     def prepare(self):
         s = self.job["strata"]
@@ -494,6 +670,14 @@ class StrataEngine(Engine):
                        label="uv")
             run_logged(["uv", "pip", "install", "-q", "--python", f"{STRATA_ROOT}/.venv/bin/python", "-r",
                         f"{STRATA_ROOT}/requirements.txt"], self.status, label="uv")
+            # setup.py's pip step installs the same list again unless its record says this venv has it
+            with open(f"{STRATA_ROOT}/requirements.txt", encoding="utf-8") as f:
+                reqs = strata_requirement_lines(f.read())
+            with open(f"{STRATA_ROOT}/.venv/.strata-pip.json", "w", encoding="utf-8") as f:
+                json.dump(sorted(set(reqs)), f, indent=0)
+        if not os.path.exists(STRATA_MTP):
+            self.mtp = threading.Thread(target=self.build_mtp, daemon=True)
+            self.mtp.start()
         z = s.get("engine_zip_remote")
         if z and not os.path.exists(f"{STRATA_ROOT}/engine/strata"):
             # the Mac uploads the zip over SSH after the agent has started (as <zip>.part, renamed when complete)
@@ -514,7 +698,67 @@ class StrataEngine(Engine):
         elif not os.path.exists(f"{STRATA_ROOT}/engine/strata"):
             self.status.log("no prebuilt engine: Strata's setup compiles it (about 10 minutes on an L4)")
 
-    def install(self, files):
+    def build_mtp(self):
+        """Strata's MTP draft layer, built while the model downloads; setup.py reuses an existing Strata-data/mtp.
+
+        The steps are setup's own (tools/mtp_fetch.py, mtp_pack.py, mtp_rt.py, and mtp_fetch.py verify, whose record
+        makes setup's corruption check instant) in a folder renamed to Strata-data/mtp only when all of them
+        succeeded.  Three are faster: the inventory reads the shards' headers at once, the tensors are downloaded
+        over several connections before mtp_fetch.py checks their SHA-256s, and the experts are quantized on several
+        threads.  A failure leaves the layer to setup."""
+        t0, tmp = now(), f"{STRATA_MTP}.partial"
+        env = dict(os.environ, PYTHONUNBUFFERED="1", STRATA_GGUF_PY=f"{STRATA_ROOT}/third_party/llama.cpp/gguf-py")
+
+        def tool(*args):
+            if self.mtp_cancel.is_set():
+                raise AgentError("setup went ahead without it")
+            run_logged([f"{STRATA_ROOT}/.venv/bin/python", *args], self.status, cwd=STRATA_ROOT, env=env,
+                       timeout=30 * 60, label="mtp", show=False)
+
+        def threaded(name, source, script, args):
+            """A step through its threaded variant (saved as WORK/name), or as Strata ships it if that fails."""
+            with open(f"{WORK}/{name}", "w", encoding="utf-8") as f:
+                f.write(source)
+            try:
+                tool(f"{WORK}/{name}", *args)
+            except AgentError as e:
+                self.status.log(f"[mtp] {name} failed ({e}): {' '.join(script)} instead")
+                tool(*script, *args)
+
+        try:
+            shutil.rmtree(tmp, ignore_errors=True)
+            tool("-c", "import setup; setup.get_llama_cpp()")     # gguf-py at Strata's llama.cpp commit
+            threaded("mtp_inventory_threaded.py", MTP_INVENTORY_THREADED, ["tools/mtp_fetch.py", "inventory"],
+                     ["--out", tmp])
+            try:
+                with open(f"{tmp}/mtp-inventory.json", encoding="utf-8") as f:
+                    files, sources = mtp_prefill(json.load(f))
+                Downloader(None, None, files, f"{tmp}/tensors", chunk_size=64 << 20, sources=sources).run()
+            except Exception as e:           # noqa: BLE001 - mtp_fetch.py downloads them itself
+                self.status.log(f"[mtp] the parallel download failed ({e}): mtp_fetch.py downloads the tensors")
+                shutil.rmtree(f"{tmp}/tensors", ignore_errors=True)
+            tool("tools/mtp_fetch.py", "fetch", "--out", tmp)
+            threaded("mtp_pack_threaded.py", MTP_PACK_THREADED, ["tools/mtp_pack.py"],
+                     ["--src", tmp, "--experts", "q2_0", "--out", f"{tmp}/mtp-q2_0.gguf"])
+            tool("tools/mtp_rt.py", "--gguf", f"{tmp}/mtp-q2_0.gguf", "--out", f"{tmp}/rt")
+            tool("tools/mtp_fetch.py", "verify", "--out", tmp)
+            if self.mtp_cancel.is_set():
+                raise AgentError("setup went ahead without it")
+            os.rename(tmp, STRATA_MTP)
+            self.status.log(f"MTP draft layer ready in {now() - t0:.0f} s")
+        except Exception as e:               # noqa: BLE001 - setup builds the layer itself
+            self.status.log(f"MTP draft layer not built ahead ({e}): setup builds it")
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def install(self, files, verified=None):
+        write_finish_marks(verified or {})
+        if self.mtp is not None and self.mtp.is_alive():
+            self.status.log("waiting for the MTP draft layer")
+            self.status.update(message="waiting for the MTP draft layer")
+            self.mtp.join(20 * 60)
+            if self.mtp.is_alive():
+                self.mtp_cancel.set()
+                self.status.log("the MTP draft layer takes too long: setup builds it")
         env = dict(os.environ, PYTHONUNBUFFERED="1")
         run_logged([f"{STRATA_ROOT}/.venv/bin/python", *strata_setup_args(self.job)], self.status,
                    cwd=STRATA_ROOT, env=env, timeout=90 * 60, label="setup")
@@ -683,23 +927,26 @@ def run_job(job, status):
 
         d = job["download"]
         status.phase("downloading", d["repo"])
-        listing = hf_list_files(d["repo"], d.get("revision", "main"), job.get("hf_token"))
+        listing, lfs = hf_list_files(d["repo"], d.get("revision", "main"), job.get("hf_token"))
         files = select_files(listing, d.get("files"), d.get("include"), d.get("exclude"))
         status.log(f"{len(files)} files, {fmt_bytes(sum(s for _, s in files))}")
         free = shutil.disk_usage("/content").free if os.path.isdir("/content") else None
         need = sum(s for _, s in files)
         if free is not None and need > free - (8 << 30):
             raise AgentError(f"not enough disk: the model needs {fmt_bytes(need)}, {fmt_bytes(free)} is free")
-        paths = Downloader(d["repo"], d.get("revision", "main"), files, d["dest"], token=job.get("hf_token"),
-                           connections=d.get("connections", 8), flatten=d.get("flatten", False),
-                           status=status).run()
-        status.log(f"downloaded {len(paths)} files")
+        sha256s = {p: lfs[p] for p, _ in files if p in lfs} if engine.wants_sha256() else {}
+        dl = Downloader(d["repo"], d.get("revision", "main"), files, d["dest"], token=job.get("hf_token"),
+                        connections=d.get("connections", 8), flatten=d.get("flatten", False), status=status,
+                        sha256s=sha256s)
+        paths = dl.run()
+        checked = f", {len(dl.verified)} SHA-256-checked" if dl.verified else ""
+        status.log(f"downloaded {len(paths)} files{checked}")
         prep_thread.join()
         if prep_error:
             raise prep_error[0]
 
         status.phase("installing", f"{engine.name} setup")
-        engine.install(paths)
+        engine.install(paths, dl.verified)
 
         status.phase("launching")
         engine.launch()

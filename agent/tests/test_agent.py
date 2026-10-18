@@ -1,3 +1,4 @@
+import hashlib
 import importlib.util
 import io
 import json
@@ -62,6 +63,14 @@ class SelectFilesTest(unittest.TestCase):
         got = agent.select_files(self.listing, include=["IQ2_XS/*.gguf"])
         self.assertEqual(len(got), 2)
 
+    def test_repo_files_keeps_lfs_hashes(self):
+        info = {"siblings": [{"rfilename": "UD-Q4_K_XL/a-00001-of-00002.gguf", "size": 10,
+                              "lfs": {"sha256": "ab" * 32, "size": 10, "pointerSize": 134}},
+                             {"rfilename": "README.md", "size": 3}, {"rfilename": "config.json"}]}
+        files, sha = agent.repo_files(info)
+        self.assertEqual(files, [("UD-Q4_K_XL/a-00001-of-00002.gguf", 10), ("README.md", 3), ("config.json", 0)])
+        self.assertEqual(sha, {"UD-Q4_K_XL/a-00001-of-00002.gguf": "ab" * 32})
+
 
 class ChunkPlanTest(unittest.TestCase):
     def test_chunks_cover_every_byte_once(self):
@@ -89,10 +98,10 @@ class DownloaderTest(unittest.TestCase):
                       "three.json": b"{}"}
         self.files = [(k, len(v)) for k, v in self.blobs.items()]
 
-    def run_download(self, hub, flatten):
+    def run_download(self, hub, flatten, **kw):
         with tempfile.TemporaryDirectory() as d:
             dl = agent.Downloader("org/repo", "abc", self.files, d, connections=4, chunk_size=65_536,
-                                  flatten=flatten, opener=hub)
+                                  flatten=flatten, opener=hub, **kw)
             with mock.patch.object(agent.time, "sleep", lambda s: None):   # retries back off instantly
                 paths = dl.run()
             contents = {p: pathlib.Path(p).read_bytes() for p in paths}
@@ -111,6 +120,88 @@ class DownloaderTest(unittest.TestCase):
         for (name, _), path in zip(self.files, paths):
             self.assertEqual(os.path.dirname(path), d)
             self.assertEqual(contents[path], self.blobs[name])
+
+    def test_sha256_checked_while_downloading(self):
+        sha = {name: hashlib.sha256(data).hexdigest() for name, data in self.blobs.items()}
+        d, _, _, dl = self.run_download(FakeHub(self.blobs, fail_every=7), flatten=True, sha256s=sha)
+        self.assertEqual(dl.verified, {os.path.join(d, os.path.basename(n)): h for n, h in sha.items()})
+
+    def test_only_named_files_are_hashed(self):
+        sha = {"dir/two.gguf": hashlib.sha256(self.blobs["dir/two.gguf"]).hexdigest()}
+        d, _, _, dl = self.run_download(FakeHub(self.blobs), flatten=False, sha256s=sha)
+        self.assertEqual(list(dl.verified), [os.path.join(d, "dir/two.gguf")])
+
+    def test_sha256_mismatch_is_an_error(self):
+        with self.assertRaisesRegex(agent.AgentError, "SHA-256"):
+            self.run_download(FakeHub(self.blobs), flatten=False, sha256s={"dir/one.gguf": "0" * 64})
+
+    def test_empty_file_hash(self):
+        with tempfile.TemporaryDirectory() as d:
+            dl = agent.Downloader("org/repo", "abc", [("empty.bin", 0)], d, opener=FakeHub({}),
+                                  sha256s={"empty.bin": hashlib.sha256(b"").hexdigest()})
+            dl.run()
+            self.assertEqual(list(dl.verified), [os.path.join(d, "empty.bin")])
+
+    def test_contiguous_mark_waits_for_gaps(self):
+        dl = agent.Downloader("org/repo", "abc", [("f", 30)], "/nowhere")
+        dl._finished("f", 10, 19)
+        self.assertEqual(dl.contiguous["f"], 0)
+        dl._finished("f", 0, 9)
+        self.assertEqual(dl.contiguous["f"], 20)
+        dl._finished("f", 20, 29)
+        self.assertEqual(dl.contiguous["f"], 30)
+
+    def test_byte_ranges_of_another_file(self):
+        shard = self.blobs["dir/one.gguf"]
+        url = "https://huggingface.co/org/ckpt/resolve/abc/model-00002.safetensors"
+        files = [("a.bin", 300_000), ("b.bin", 77)]
+        with tempfile.TemporaryDirectory() as d:
+            agent.Downloader(None, None, files, d, connections=3, chunk_size=65_536,
+                             opener=FakeHub({"model-00002.safetensors": shard}),
+                             sources={"a.bin": (url, 1000), "b.bin": (url, 900_000)}).run()
+            self.assertEqual(pathlib.Path(d, "a.bin").read_bytes(), shard[1000:301_000])
+            self.assertEqual(pathlib.Path(d, "b.bin").read_bytes(), shard[900_000:900_077])
+
+
+class StrataPrepTest(unittest.TestCase):
+    def test_requirement_lines_as_setup_records_them(self):
+        text = ('# pinned (#214)\nnumpy==2.5.3; python_version >= "3.12"\n\njinja2==3.1.6  # templates\n'
+                '   \ncolorama==0.4.6; sys_platform == "win32"\n')
+        self.assertEqual(agent.strata_requirement_lines(text),
+                         ['numpy==2.5.3; python_version >= "3.12"', "jinja2==3.1.6",
+                          'colorama==0.4.6; sys_platform == "win32"'])
+
+    def test_finish_marks_hold_the_sha256(self):
+        with tempfile.TemporaryDirectory() as d:
+            shard = os.path.join(d, "Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00004.gguf")
+            agent.write_finish_marks({shard: "cd" * 32})
+            self.assertEqual(pathlib.Path(shard + ".done").read_text(), "sha256 " + "cd" * 32)
+
+    def test_mtp_prefill_ranges(self):
+        repo = "https://huggingface.co/Qwen/Qwen3.8-Flash-Next/resolve/de4b8e4d/"
+        inv = {"repo": repo, "tensors": [
+            {"name": "mtp.fc_hidden.weight", "shard": "model-00002-of-00131.safetensors", "dtype": "BF16",
+             "shape": [2560, 5120], "start": 5000, "end": 26219999, "bytes": 26215000},
+            {"name": "mtp.layers.0.mlp.experts.down_proj", "shard": "model-00131-of-00131.safetensors",
+             "dtype": "BF16", "shape": [512, 2560, 640], "start": 8, "end": 1677721607, "bytes": 1677721600}]}
+        files, sources = agent.mtp_prefill(inv)
+        self.assertEqual(files, [("mtp.fc_hidden.weight.bin", 26215000),
+                                 ("mtp.layers.0.mlp.experts.down_proj.bin", 1677721600)])
+        self.assertEqual(sources["mtp.fc_hidden.weight.bin"], (repo + "model-00002-of-00131.safetensors", 5000))
+        self.assertEqual(sources["mtp.layers.0.mlp.experts.down_proj.bin"][1], 8)
+
+    def test_sha256_only_for_families_setup_checks(self):
+        def strata(family, gpu=None):
+            job = {"remote_port": 8081, "strata": {"family": family}, "gpu_settings": {"strata": gpu or {}}}
+            return agent.StrataEngine(job, None)
+        self.assertTrue(strata("unsloth").wants_sha256())
+        self.assertFalse(strata("qwen").wants_sha256())
+        self.assertTrue(strata("qwen", {"family": "unsloth"}).wants_sha256())
+        self.assertFalse(agent.VLLMEngine({"remote_port": 8082}, None).wants_sha256())
+
+    def test_threaded_drivers_compile(self):
+        compile(agent.MTP_INVENTORY_THREADED, "mtp_inventory_threaded.py", "exec")
+        compile(agent.MTP_PACK_THREADED, "mtp_pack_threaded.py", "exec")
 
 
 class MetricsTest(unittest.TestCase):
