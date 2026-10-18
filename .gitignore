@@ -1,0 +1,11 @@
+.DS_Store
+__pycache__/
+*.pyc
+
+# Swift package build output
+app/.build/
+app/build/
+app/.swiftpm/
+
+# prebuilt engines are large: keep only their checksums in git
+engine-cache/*.zip

@@ -1,0 +1,33 @@
+{
+  "id": "qwen38-strata-light",
+  "name": "Qwen3.8 Flash Next（軽量）",
+  "summary": "ISTA-DASLabのIQ2_XSをStrataでL4に載せる安い構成。Hermesなどのコーディング用。",
+  "engine": "strata",
+  "served_model_name": "qwen3.8-flash-next",
+  "local_port": 18081,
+  "remote_port": 8081,
+  "gpu_options": [
+    {"gpu": "L4", "label": "L4", "est_cu_per_hour": 1.54}
+  ],
+  "download": {
+    "repo": "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+    "revision": "ed59f92082b1e93c0e96d60a8b11aab089b52f09",
+    "files": [
+      "IQ2_XS/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf",
+      "IQ2_XS/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00002-of-00002.gguf"
+    ],
+    "dest": "/content/models/qwen38-iq2_xs",
+    "flatten": true,
+    "connections": 8
+  },
+  "strata": {
+    "tag": "v0.1.45",
+    "commit": "477ac13cbe8e582c20484871ce459d20d82df09d",
+    "engine_zip": "strata-engine-0.1.45-477ac13-cuda13.0-sm80-89-90-120.zip",
+    "family": "qwen",
+    "model": "IQ2_XS",
+    "context": 65536,
+    "vision": "no"
+  },
+  "load_timeout_minutes": 40
+}
