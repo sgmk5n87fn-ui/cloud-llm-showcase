@@ -6,9 +6,15 @@ import SwiftUI
 @MainActor
 final class SessionViewModel: ObservableObject, Identifiable {
     let recipe: Recipe
-    @Published var snapshot = RunSnapshot()
+    @Published var snapshot = RunSnapshot() {
+        didSet { announce(from: oldValue) }
+    }
     @Published var selectedGPU: String
     private(set) var runner: SessionRunner?
+    /// The user pressed stop, so the end of the run needs no notification.
+    private var stoppedByUser = false
+    /// When a request through the gateway last started this model: the next ones must not start it again.
+    var wokenAt: Date?
 
     nonisolated var id: String { recipe.id }
 
@@ -31,9 +37,53 @@ final class SessionViewModel: ObservableObject, Identifiable {
 
     var selectedOption: GPUOption? { recipe.gpuOptions.first { $0.id == selectedGPU } ?? recipe.gpuOptions.first }
 
-    func start() { Task { await runner?.start(preferredGPU: selectedGPU) } }
-    func stop() async { await runner?.stop() }
+    /// How long the last start on the selected GPU took.
+    var expectedStart: TimeInterval? { StartHistory.last(recipeId: recipe.id, gpu: selectedGPU) }
+
+    func start() {
+        stoppedByUser = false
+        Task { await runner?.start(preferredGPU: selectedGPU) }
+    }
+
+    func stop() async {
+        stoppedByUser = true
+        await runner?.stop()
+    }
+
     func attach(_ rec: SessionRecord) { Task { await runner?.attach(rec) } }
+
+    /// The run is on its way down: the user pressed stop, or the agent is releasing the VM.
+    var isStopping: Bool {
+        snapshot.stage == .stopping || (snapshot.stage.isActive && ["stopping", "stopped"].contains(snapshot.status?.phase))
+    }
+
+    /// The state /v1/models shows for this model.
+    var gatewayState: String {
+        if snapshot.isReady { return "ready" }
+        if isStopping { return "stopping" }
+        if snapshot.stage.isActive { return "starting" }
+        if case .failed = snapshot.stage { return "failed" }
+        return "stopped"
+    }
+
+    private func announce(from old: RunSnapshot) {
+        let new = snapshot
+        if new.isReady && !old.isReady, let after = new.readyAfter {
+            Notifier.shared.post(title: "\(recipe.name)が使えます",
+                                 body: "起動まで\(Format.duration(after))。\(AppModel.shared.connectionHint(for: recipe))",
+                                 recipeId: recipe.id)
+        }
+        switch new.stage {
+        case .failed(let message):
+            if case .failed = old.stage { break }
+            Notifier.shared.post(title: "\(recipe.name)を起動できませんでした", body: message, recipeId: recipe.id)
+        case .ended(let message):
+            guard old.stage.isActive, !stoppedByUser else { break }
+            Notifier.shared.post(title: "\(recipe.name)が止まりました", body: message, recipeId: recipe.id)
+        default:
+            break
+        }
+    }
 }
 
 @MainActor
@@ -46,8 +96,18 @@ final class AppModel: ObservableObject {
     @Published var settings = RunSettings.load()
     @Published var problem: String?
     @Published var selection: String?
+    @Published var gatewayProblem: String?
     private(set) var colab: ColabCLI?
     private var usageTask: Task<Void, Never>?
+    private var gateway: Gateway?
+    private var gatewayConfig: GatewayConfig?
+    private var gatewayRetry: Task<Void, Never>?
+
+    private struct GatewayConfig: Equatable {
+        var enabled: Bool
+        var port: Int
+        var apiKey: String?
+    }
 
     private init() {
         reload()
@@ -72,6 +132,136 @@ final class AppModel: ObservableObject {
         }
         reattach()
         startUsagePolling()
+        startGateway()
+    }
+
+    // MARK: - the gateway
+
+    /// (Re)start the gateway when its settings changed, or when it could not start before.
+    func startGateway() {
+        let config = GatewayConfig(enabled: settings.gatewayEnabled, port: settings.gatewayPort, apiKey: settings.apiKey)
+        if config == gatewayConfig && (gateway != nil || !config.enabled) { return }
+        gatewayRetry?.cancel()
+        gateway?.stop()
+        gateway = nil
+        gatewayProblem = nil
+        gatewayConfig = config
+        guard config.enabled, !openGateway(config) else { return }
+        // a copy of the app that is still quitting holds the port for a moment: keep trying for a while
+        gatewayRetry = Task { [weak self] in
+            for _ in 0..<24 {
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                guard let self, !Task.isCancelled, self.gateway == nil, self.gatewayConfig == config else { return }
+                if self.openGateway(config) { return }
+            }
+        }
+    }
+
+    private func openGateway(_ config: GatewayConfig) -> Bool {
+        let g = Gateway(port: config.port, apiKey: config.apiKey, handlers: GatewayHandlers(
+            models: { await MainActor.run { AppModel.shared.gatewayModels() } },
+            route: { name in await MainActor.run { AppModel.shared.gatewayRoute(for: name) } }))
+        do {
+            try g.start { problem in
+                DispatchQueue.main.async { MainActor.assumeIsolated { AppModel.shared.gatewayProblem = problem } }
+            }
+            gateway = g
+            gatewayProblem = nil
+            return true
+        } catch {
+            gatewayProblem = error.localizedDescription
+            return false
+        }
+    }
+
+    /// The URL and model name a client should use for a recipe.
+    func connectionHint(for recipe: Recipe) -> String {
+        settings.gatewayEnabled && gatewayProblem == nil
+            ? "Base URL \(settings.gatewayEndpoint)・モデル名 \(recipe.id)"
+            : "Base URL \(recipe.endpoint)・モデル名 \(recipe.servedModelName)"
+    }
+
+    func gatewayModels() -> [GatewayModel] {
+        sessions.map { GatewayModel(id: $0.recipe.id, name: $0.recipe.name, state: $0.gatewayState) }
+    }
+
+    /// Which run a request's "model" goes to: a recipe's id, or the engine's own name for it.
+    func gatewayRoute(for requested: String?) -> GatewayRoute {
+        let ids = sessions.map(\.recipe.id).joined(separator: ", ")
+        guard let requested, !requested.isEmpty else {
+            let ready = sessions.filter { $0.snapshot.isReady }
+            if ready.count == 1 { return route(to: ready[0]) }
+            return .refuse(status: 400, code: "model_required",
+                           message: "\"model\" にモデル名を指定してください（\(ids)）", retryAfter: nil)
+        }
+        var matches = sessions.filter { $0.recipe.id == requested }
+        if matches.isEmpty { matches = sessions.filter { $0.recipe.servedModelName == requested } }
+        guard !matches.isEmpty else {
+            return .refuse(status: 404, code: "model_not_found",
+                           message: "モデル \(requested) はありません。使えるのは \(ids) です", retryAfter: nil)
+        }
+        // two recipes can share the engine's name: the one that runs wins
+        if let vm = matches.first(where: { $0.snapshot.isReady }) ?? matches.first(where: { $0.snapshot.stage.isActive }) {
+            return route(to: vm)
+        }
+        guard matches.count == 1 else {
+            return .refuse(status: 400, code: "model_ambiguous",
+                           message: "\(requested) だと \(matches.map(\.recipe.id).joined(separator: " と ")) のどれか分かりません。レシピのIDで指定してください",
+                           retryAfter: nil)
+        }
+        return route(to: matches[0])
+    }
+
+    private func route(to vm: SessionViewModel) -> GatewayRoute {
+        let snap = vm.snapshot
+        if snap.isReady { return .forward(port: vm.recipe.localPort, model: vm.recipe.servedModelName) }
+        if vm.isStopping {
+            return .refuse(status: 503, code: "model_stopping",
+                           message: "\(vm.recipe.name)は止めているところです。止まってから送ると、もう一度起動します",
+                           retryAfter: 15)
+        }
+        if snap.stage.isActive || (vm.wokenAt.map { Date().timeIntervalSince($0) < 30 } ?? false) {
+            return .refuse(status: 503, code: "model_starting", message: startingMessage(vm), retryAfter: 30)
+        }
+        if case .failed(let message) = snap.stage {
+            return .refuse(status: 503, code: "model_failed",
+                           message: "\(vm.recipe.name)は前回の起動に失敗しました（\(message)）。アプリで確かめてから起動してください",
+                           retryAfter: nil)
+        }
+        guard settings.wakeOnRequest else {
+            return .refuse(status: 503, code: "model_stopped",
+                           message: "\(vm.recipe.name)は止まっています。Cloud LLMのアプリから起動してください", retryAfter: nil)
+        }
+        if let problem {
+            return .refuse(status: 503, code: "not_ready", message: problem, retryAfter: nil)
+        }
+        if let other = sessions.first(where: {
+            $0.id != vm.id && $0.snapshot.stage.isActive && $0.recipe.localPort == vm.recipe.localPort
+        }) {
+            return .refuse(status: 409, code: "port_in_use",
+                           message: "\(other.recipe.name)が同じポート\(vm.recipe.localPort)で動いているので、\(vm.recipe.name)は起動できません。先に止めてください",
+                           retryAfter: nil)
+        }
+        vm.wokenAt = Date()
+        vm.start()
+        Notifier.shared.post(title: "\(vm.recipe.name)を起動します", body: "止まっているモデルにリクエストが来ました。",
+                             recipeId: vm.recipe.id)
+        let eta = vm.expectedStart.map { "前回は\(Format.duration($0))で使えるようになりました。" } ?? ""
+        return .refuse(status: 503, code: "model_starting",
+                       message: "\(vm.recipe.name)を起動します。\(eta)使えるようになったら送り直してください", retryAfter: 30)
+    }
+
+    private func startingMessage(_ vm: SessionViewModel) -> String {
+        let snap = vm.snapshot
+        var detail = snap.status.map { agentPhaseTitle($0.phase) } ?? snap.stage.title
+        if snap.status?.phase == "downloading", let f = snap.status?.download?.fraction {
+            detail += " \(Int(f * 100))%"
+        }
+        if let expected = snap.expectedStartSeconds, let t0 = snap.requestedAt {
+            let left = max(60, expected - Date().timeIntervalSince(t0))
+            detail += "・あと約\(Int((left / 60).rounded(.up)))分"
+        }
+        return "\(vm.recipe.name)を起動しています（\(detail)）。使えるようになったら送り直してください"
     }
 
     /// Reconnect to sessions this Mac started before the app last quit; forget the ones Colab no longer has.
@@ -127,6 +317,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+        MainActor.assumeIsolated { Notifier.shared.setUp() }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }

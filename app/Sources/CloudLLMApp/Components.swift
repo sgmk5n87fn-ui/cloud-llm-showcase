@@ -57,11 +57,12 @@ struct StepTimeline: View {
                         }
                     }
                     Text(step.title).font(.caption2).foregroundStyle(here || done ? .primary : .secondary)
+                        .lineLimit(1).minimumScaleFactor(0.75)
                 }
                 .frame(maxWidth: .infinity)
                 if i < steps.count - 1 {
                     Rectangle().fill(i < index ? Color.accentColor : Color.secondary.opacity(0.25))
-                        .frame(height: 2).frame(maxWidth: 40).offset(y: -9)
+                        .frame(height: 2).frame(maxWidth: 24).offset(y: -9)
                 }
             }
         }
@@ -111,24 +112,41 @@ struct DownloadCard: View {
 
 struct EndpointCard: View {
     let recipe: Recipe
-    let apiKey: String?
+    let settings: RunSettings
+    let gatewayProblem: String?
+    /// While the model is ready.
     let activity: AgentStatus.Activity?
+
+    private var viaGateway: Bool { settings.gatewayEnabled && gatewayProblem == nil }
 
     var body: some View {
         Card(title: "接続先（OpenAI互換API）", systemImage: "network") {
-            CopyRow(label: "Base URL", value: recipe.endpoint)
-            CopyRow(label: "モデル名", value: recipe.servedModelName)
-            CopyRow(label: "APIキー", value: (apiKey?.isEmpty == false) ? apiKey! : "（不要。任意の文字列でOK）",
-                    copyValue: apiKey ?? "")
+            CopyRow(label: "Base URL", value: viaGateway ? settings.gatewayEndpoint : recipe.endpoint)
+            CopyRow(label: "モデル名", value: viaGateway ? recipe.id : recipe.servedModelName)
+            CopyRow(label: "APIキー", value: (settings.apiKey?.isEmpty == false) ? settings.apiKey! : "（不要。任意の文字列でOK）",
+                    copyValue: settings.apiKey ?? "")
             if let a = activity {
                 let idle = Format.duration(a.idleSeconds)
                 let auto = (a.autoStopMinutes ?? 0) > 0 ? "・\(Int(a.autoStopMinutes!))分アイドルで自動停止" : ""
                 Text("リクエスト \(Int(a.requests ?? 0))件・処理中 \(Int(a.inFlight ?? 0))件・アイドル \(idle)\(auto)")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            Text("このMacの中だけで使えます（SSHのポートフォワード）。チャットアプリやHermesには上のURLとモデル名を設定してください。")
-                .font(.caption).foregroundStyle(.secondary)
+            if let gatewayProblem {
+                Label(gatewayProblem, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange)
+            }
+            Text(note).font(.caption).foregroundStyle(.secondary)
         }
+    }
+
+    private var note: String {
+        guard viaGateway else {
+            return "このMacの中だけで、モデルが動いている間だけ使えます（SSHのポートフォワード）。チャットアプリやHermesには上のURLとモデル名を設定してください。"
+        }
+        let wake = settings.wakeOnRequest
+            ? "止まっているときにリクエストが来ると起動します（起動中は503と残り時間を返します）。"
+            : "止まっているときのリクエストには503を返します。"
+        return "このURLは全部のモデルで共通で、モデル名で切り替わります。アプリが動いている間、このMacの中だけで使えます。\(wake)"
+            + "直接つなぐなら \(recipe.endpoint)（モデル名 \(recipe.servedModelName)、動いている間だけ）。"
     }
 }
 

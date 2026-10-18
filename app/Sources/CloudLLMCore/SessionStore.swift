@@ -67,3 +67,30 @@ public enum SessionStore {
         try? enc.encode(list).write(to: Paths.sessionsFile, options: .atomic)
     }
 }
+
+/// How long the last start of each recipe took on each GPU, from the start button to "ready", so a start can say
+/// how long it will take.
+public enum StartHistory {
+    private static let lock = NSLock()
+
+    public static func last(recipeId: String, gpu: String) -> TimeInterval? {
+        lock.withLock { read()[key(recipeId, gpu)] }
+    }
+
+    public static func record(recipeId: String, gpu: String, seconds: TimeInterval) {
+        lock.withLock {
+            var all = read()
+            all[key(recipeId, gpu)] = seconds.rounded()
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try? enc.encode(all).write(to: Paths.startHistoryFile, options: .atomic)
+        }
+    }
+
+    static func key(_ recipeId: String, _ gpu: String) -> String { "\(recipeId) on \(gpu)" }
+
+    private static func read() -> [String: Double] {
+        guard let data = try? Data(contentsOf: Paths.startHistoryFile) else { return [:] }
+        return (try? JSONDecoder().decode([String: Double].self, from: data)) ?? [:]
+    }
+}

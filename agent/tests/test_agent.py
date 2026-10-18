@@ -292,5 +292,18 @@ class StatusTest(unittest.TestCase):
             self.assertTrue(st.get("log_tail")[-1].endswith("line 99"))
 
 
+class AgentLockTest(unittest.TestCase):
+    def test_a_second_agent_does_not_start(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "agent.lock")
+            first = agent.hold_agent_lock(path)
+            self.assertIsNotNone(first)
+            self.assertIsNone(agent.hold_agent_lock(path))
+            first.close()
+            again = agent.hold_agent_lock(path)
+            self.assertIsNotNone(again)
+            again.close()
+
+
 if __name__ == "__main__":
     unittest.main()

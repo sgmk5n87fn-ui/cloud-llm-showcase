@@ -34,11 +34,13 @@ public enum JobBuilder {
             "high_mem": .bool(option.highMem),
             "remote_port": .int(recipe.remotePort),
             "served_model_name": .string(recipe.servedModelName),
-            "auto_stop_idle_minutes": .int(max(0, settings.autoStopIdleMinutes)),
+            "auto_stop_idle_minutes": .int(settings.idleMinutes(for: option.gpu)),
             "max_hours": .double(max(0, settings.maxHours)),
             "download": recipe.download,
             "load_timeout_minutes": .int(recipe.loadTimeoutMinutes ?? 30),
-            "error_grace_minutes": .int(20),
+            // the app saves the logs and releases the VM as soon as it sees the error; this wait is for when
+            // nothing is watching (the Mac asleep, the CLI left with --keep)
+            "error_grace_minutes": .int(5),
             "release_vm_on_stop": .bool(true),
         ]
         if var strata = recipe.strata?.object {

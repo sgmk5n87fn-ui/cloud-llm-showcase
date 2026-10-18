@@ -14,6 +14,7 @@ The kernel stays busy for as long as the agent runs, which is what keeps the Col
 Only the standard library is used, so the file also imports on the Mac for the unit tests.
 """
 
+import fcntl
 import fnmatch
 import hashlib
 import json
@@ -36,6 +37,7 @@ STATUS_PATH = f"{WORK}/status.json"
 AGENT_LOG = f"{WORK}/agent.log"
 SERVER_LOG = f"{WORK}/server.log"
 STOP_FLAG = f"{WORK}/stop"
+LOCK_PATH = f"{WORK}/agent.lock"
 STRATA_ROOT = "/content/Strata"
 STRATA_DATA = "/content/Strata-data"
 STRATA_REPO = "https://github.com/Niko1221/Strata.git"
@@ -974,8 +976,8 @@ def run_job(job, status):
         status.update(error=msg, force=True)
         status.phase("error", msg)
         kill_tree(engine.proc, grace=10)
-        # keep the VM a while so the app can read the logs, then release it
-        grace = job.get("error_grace_minutes", 20) * 60
+        # keep the VM a while so the app can read the logs, then release it (the app releases it sooner)
+        grace = job.get("error_grace_minutes", 5) * 60
         t0 = now()
         while now() - t0 < grace and not os.path.exists(STOP_FLAG):
             time.sleep(5)
@@ -984,8 +986,24 @@ def run_job(job, status):
             release_vm(status, f"error: {msg}")
 
 
+def hold_agent_lock(path=LOCK_PATH):
+    """The lock that makes this the VM's only agent (kept for the life of the process), or None when another agent
+    holds it: the app tries `colab exec` again when it sees no output, and the first agent may be running anyway."""
+    f = open(path, "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return None
+    return f
+
+
 def main(job_path=JOB_PATH):
     os.makedirs(WORK, exist_ok=True)
+    lock = hold_agent_lock()
+    if lock is None:
+        print("agent already running", flush=True)
+        return
     with open(job_path, encoding="utf-8") as f:
         job = json.load(f)
     status = Status(job)

@@ -59,6 +59,14 @@ public struct RunSnapshot: Sendable, Equatable {
     public var status: AgentStatus?
     public var lastStatusAt: Date?
     public var events: [String] = []
+    /// When the start was asked for (nil for a run this Mac reattached to).
+    public var requestedAt: Date?
+    /// How long the start took to reach "ready", once it has.
+    public var readyAfter: TimeInterval?
+    /// How long the last start of this recipe on this GPU took.
+    public var expectedStartSeconds: TimeInterval?
+    /// Where the VM's logs were saved when the run failed.
+    public var logDir: URL?
 
     public init() {}
 
@@ -86,12 +94,14 @@ public actor SessionRunner {
     private var lastReconnect = Date.distantPast
     private var reconnecting = false
     private var execStartedAt: Date?
-    private var execRetried = false
+    /// Counts `colab exec` starts, so the exit of one replaced on purpose is not taken for the current one's.
+    private var execGeneration = 0
+    private var execFailed = false
     private var agentSeen = false
     private var execTail: [String] = []
 
-    /// How long the agent may take to write its first status before the start counts as stuck.
-    static let agentStartTimeout: TimeInterval = 180
+    /// How long one `colab exec` may take to show the agent's first line before it counts as stuck.
+    static let agentStartTimeout: TimeInterval = 90
 
     public init(recipe: Recipe, settings: RunSettings, colab: ColabCLI,
                 onUpdate: @escaping @Sendable (RunSnapshot) -> Void) {
@@ -118,11 +128,13 @@ public actor SessionRunner {
             fail("Strataのエンジン（\(zip)）が見つかりません。engine-cacheフォルダを確認してください")
             return
         }
-        set(.allocating)
         var options = recipe.gpuOptions
         if let preferredGPU, let i = options.firstIndex(where: { $0.id == preferredGPU }) {
             options.insert(options.remove(at: i), at: 0)
         }
+        snap.requestedAt = Date()
+        snap.expectedStartSeconds = options.first.flatMap { StartHistory.last(recipeId: recipe.id, gpu: $0.id) }
+        set(.allocating)
         var chosen: (GPUOption, String)?
         for option in options {
             if stopping { break }
@@ -147,6 +159,7 @@ public actor SessionRunner {
         snap.option = option
         snap.sessionName = name
         snap.startedAt = Date()
+        snap.expectedStartSeconds = StartHistory.last(recipeId: recipe.id, gpu: option.id)
         let rec = SessionRecord(recipeId: recipe.id, sessionName: name, gpu: option.gpu, highMem: option.highMem,
                                 gpuLabel: option.label, startedAt: snap.startedAt!, localPort: recipe.localPort,
                                 remotePort: recipe.remotePort)
@@ -158,10 +171,17 @@ public actor SessionRunner {
             return
         }
         do {
-            // the agent first: `colab exec` on a new kernel must not overlap other colab CLI processes
             set(.starting)
-            try startAgent(session: name, option: option)
+            try await startAgentAndWait(session: name, option: option)
+            guard !stopping else { return }
             try await connect(rec)
+            if !agentSeen {
+                // neither exec showed the agent's first line; it may still run with its output lost
+                guard let link, (try? await link.read(JobBuilder.remoteStatus, timeout: 25)) ?? nil != nil else {
+                    throw CloudLLMError("エージェントが動き出しませんでした（colab execの出力: \(execTail.suffix(4).joined(separator: " / "))）")
+                }
+                agentSeen = true
+            }
             if recipe.engine == "strata", let zip = recipe.engineZip, let link {
                 set(.uploading)
                 try await uploadEngine(zip, over: link)
@@ -201,7 +221,7 @@ public actor SessionRunner {
         snap = RunSnapshot()
         pollFailures = 0
         execStartedAt = nil
-        execRetried = false
+        execFailed = false
         agentSeen = false
         execTail = []
     }
@@ -233,6 +253,26 @@ public actor SessionRunner {
         event("エンジンを送りました（\(Format.duration(Date().timeIntervalSince(t0)))）")
     }
 
+    /// Start the agent and wait for its first line before any other colab CLI process runs: a `colab exec` on a new
+    /// kernel lost its connection when the SSH proxy started next to it. An exec that fails first is tried once more
+    /// (the agent refuses to run twice on one VM, so a retry cannot start a second one).
+    private func startAgentAndWait(session: String, option: GPUOption) async throws {
+        for attempt in 1...2 {
+            execFailed = false
+            try startAgent(session: session, option: option)
+            let deadline = Date().addingTimeInterval(SessionRunner.agentStartTimeout)
+            while !agentSeen && !execFailed && !stopping && Date() < deadline {
+                try await Task.sleep(nanoseconds: 500_000_000)
+            }
+            if agentSeen || stopping { return }
+            if attempt == 1 {
+                event("エージェントが動き出しません。colab execをやり直します")
+                execProcess?.terminate()
+                try await Task.sleep(nanoseconds: 3_000_000_000)
+            }
+        }
+    }
+
     private func startAgent(session: String, option: GPUOption) throws {
         let agent = try Data(contentsOf: Paths.agentScript)
         let job = try JobBuilder.encode(JobBuilder.job(recipe: recipe, option: option, settings: settings))
@@ -240,28 +280,35 @@ public actor SessionRunner {
         try JobBuilder.launcher(agentSource: agent, job: job).write(to: file, atomically: true, encoding: .utf8)
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
         execStartedAt = Date()
+        execGeneration += 1
+        let generation = execGeneration
         execProcess = try colab.exec(session: session, file: file, timeoutSeconds: 7 * 24 * 3600,
                                      onLine: { [weak self] line in Task { await self?.execLine(line) } },
-                                     onExit: { [weak self] code in Task { await self?.agentExecExited(code) } })
+                                     onExit: { [weak self] code in
+                                         Task { await self?.agentExecExited(code, generation: generation) }
+                                     })
         event("エージェントを起動しました")
     }
 
     private func execLine(_ line: String) {
         execTail.append(line)
         if execTail.count > 60 { execTail.removeFirst(execTail.count - 60) }
-        if line.contains("agent started for") { agentSeen = true }
-        // before the agent writes status.json, the CLI's own messages are the only clue to what goes wrong
-        if !agentSeen && (line.hasPrefix("[colab]") || line.contains("Traceback") || line.contains("Error")) {
+        if line.contains("agent started for") || line.contains("agent already running") { agentSeen = true }
+        guard !agentSeen else { return }
+        // before the agent's first line, the CLI's own messages are the only clue to what goes wrong
+        if line.hasPrefix("[colab]") || line.contains("Traceback") || line.contains("Error") {
             event("colab exec: \(line.prefix(300))")
         }
+        // the CLI can print its traceback and then hang instead of exiting
+        if line.contains("Traceback") || line.contains("Connection was lost") { execFailed = true }
     }
 
-    private func agentExecExited(_ code: Int32) async {
+    private func agentExecExited(_ code: Int32, generation: Int) async {
+        guard generation == execGeneration else { return }       // an exec replaced on purpose
         execProcess = nil
         guard !stopping else { return }
-        if !agentSeen && snap.status == nil {
-            let tail = execTail.suffix(6).joined(separator: " / ")
-            await abort("エージェントを起動できませんでした（colab exec コード\(code)）\(tail.isEmpty ? "" : ": \(tail)")")
+        if !agentSeen {
+            execFailed = true                                    // the start tries again, or gives up
             return
         }
         // the kernel keeps running the agent even when the CLI's connection drops; status.json tells the rest
@@ -292,8 +339,16 @@ public actor SessionRunner {
                 let previous = snap.status?.phase
                 snap.status = st
                 snap.lastStatusAt = Date()
+                if st.phase == "ready", previous != "ready", snap.readyAfter == nil, let t0 = snap.requestedAt,
+                   let option = snap.option {
+                    let after = Date().timeIntervalSince(t0)
+                    snap.readyAfter = after
+                    StartHistory.record(recipeId: recipe.id, gpu: option.id, seconds: after)
+                }
                 if previous != st.phase {
-                    event("状態: \(agentPhaseTitle(st.phase))" + ((st.message?.isEmpty == false) ? "（\(st.message!)）" : ""))
+                    var text = "状態: \(agentPhaseTitle(st.phase))" + ((st.message?.isEmpty == false) ? "（\(st.message!)）" : "")
+                    if st.phase == "ready", let after = snap.readyAfter { text += "・起動まで\(Format.duration(after))" }
+                    event(text)
                 } else {
                     publish()
                 }
@@ -301,10 +356,19 @@ public actor SessionRunner {
                     await finished("VMが解放されました（\(st.message ?? "")）")
                     return false
                 }
+                if st.phase == "error" {
+                    await agentFailed(st)
+                    return false
+                }
                 return true
             }
             if snap.status == nil {
-                return await checkAgentStart(rec)       // no status yet: the agent is still starting
+                // the agent has started but not written its first status yet
+                if let started = execStartedAt, Date().timeIntervalSince(started) > 180 {
+                    await abort("エージェントの状態が読めません（status.jsonが書かれません）")
+                    return false
+                }
+                return true
             }
             pollFailures += 1
         } catch {
@@ -319,26 +383,6 @@ public actor SessionRunner {
             if !(await link.masterAlive()) { await reconnectMaster() }
         }
         return true
-    }
-
-    /// The agent has not written status.json yet: give it time, retry `colab exec` once, then give up.
-    private func checkAgentStart(_ rec: SessionRecord) async -> Bool {
-        guard !agentSeen, let started = execStartedAt,
-              Date().timeIntervalSince(started) > SessionRunner.agentStartTimeout else { return true }
-        if !execRetried, let option = snap.option {
-            execRetried = true
-            event("エージェントが動き出しません。colab execをやり直します")
-            execProcess?.terminate()
-            do {
-                try startAgent(session: rec.sessionName, option: option)
-                return true
-            } catch {
-                await abort("エージェントを起動できませんでした: \(error.localizedDescription)")
-                return false
-            }
-        }
-        await abort("エージェントが動き出しませんでした（colab execの出力: \(execTail.suffix(4).joined(separator: " / "))）")
-        return false
     }
 
     private func masterExited(_ code: Int32) async {
@@ -374,6 +418,31 @@ public actor SessionRunner {
         pollTask?.cancel()
         await releaseVM()
         set(.ended("停止しました"))
+    }
+
+    /// The agent gave up. Its logs come to this Mac and the VM is released at once: the agent's own wait before it
+    /// releases the VM is only for when nothing is watching.
+    private func agentFailed(_ st: AgentStatus) async {
+        if let dir = await saveLogs() {
+            snap.logDir = dir
+            event("VMのログを保存しました: \(dir.path)")
+        }
+        await abort("エラーで止まりました: \(st.error ?? st.message ?? "原因不明")")
+    }
+
+    /// Copy the agent's and the server's logs (their last 4 MB) and status.json to ~/.cloudllm/logs/<session>/.
+    private func saveLogs() async -> URL? {
+        guard let link, let rec = record else { return nil }
+        let dir = Paths.logsDir.appendingPathComponent(rec.sessionName, isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var saved = false
+        for remote in [JobBuilder.remoteAgentLog, JobBuilder.remoteServerLog, JobBuilder.remoteStatus] {
+            guard let r = try? await link.run("tail -c 4000000 \(shellQuote(remote)) 2>/dev/null || true", timeout: 60),
+                  r.status == 0, !r.stdout.isEmpty else { continue }
+            let file = dir.appendingPathComponent((remote as NSString).lastPathComponent)
+            if (try? Data(r.stdout.utf8).write(to: file)) != nil { saved = true }
+        }
+        return saved ? dir : nil
     }
 
     /// A start that cannot go on: release the VM so it does not keep billing.

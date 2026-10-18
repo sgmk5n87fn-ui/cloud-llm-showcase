@@ -31,10 +31,11 @@ final class JobTests: XCTestCase {
         let recipe = try XCTUnwrap(recipes.first { $0.id == "qwen38-strata-quality" })
         let a100 = try XCTUnwrap(recipe.gpuOptions.first { $0.highMem })
         var settings = RunSettings()
-        settings.autoStopIdleMinutes = 45
+        settings.idleMinutesByGPU["A100"] = 45
         let job = JobBuilder.job(recipe: recipe, option: a100, settings: settings)
         XCTAssertEqual(job["gpu"]?.string, "A100")
         XCTAssertEqual(job["auto_stop_idle_minutes"]?.int, 45)
+        XCTAssertEqual(job["error_grace_minutes"]?.int, 5)
         XCTAssertEqual(job["strata"]?["context"]?.int, 131072)
         XCTAssertEqual(job["gpu_settings"]?["strata"]?["context"]?.int, 65536)
         XCTAssertEqual(job["strata"]?["engine_zip_remote"]?.string,
@@ -45,6 +46,25 @@ final class JobTests: XCTestCase {
         let text = String(decoding: try JobBuilder.encode(job), as: UTF8.self)
         XCTAssertTrue(text.contains("\"context\" : 131072"), text)
         XCTAssertFalse(text.contains("131072.0"))
+    }
+}
+
+final class SettingsTests: XCTestCase {
+    func testIdleMinutesArePerGPU() throws {
+        let s = RunSettings()
+        XCTAssertEqual(s.idleMinutes(for: "L4"), 60)
+        XCTAssertEqual(s.idleMinutes(for: "G4"), 20)
+        XCTAssertEqual(s.idleMinutes(for: "A100"), 20)
+        XCTAssertEqual(s.idleMinutes(for: "TPU"), 30)
+
+        // a saved file keeps its own values and gets the defaults for GPUs it does not name
+        let saved = #"{"idle_minutes_by_gpu": {"G4": 10}, "max_hours": 4}"#
+        let d = try JSONDecoder().decode(RunSettings.self, from: Data(saved.utf8))
+        XCTAssertEqual(d.idleMinutes(for: "G4"), 10)
+        XCTAssertEqual(d.idleMinutes(for: "L4"), 60)
+        XCTAssertEqual(d.maxHours, 4)
+        XCTAssertTrue(d.gatewayEnabled)
+        XCTAssertEqual(d.gatewayEndpoint, "http://127.0.0.1:18080/v1")
     }
 }
 

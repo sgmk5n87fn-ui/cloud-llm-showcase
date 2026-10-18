@@ -14,6 +14,9 @@ public enum Paths {
     public static var runDir: URL { ensure(home.appendingPathComponent("run", isDirectory: true)) }
     public static var settingsFile: URL { home.appendingPathComponent("settings.json") }
     public static var sessionsFile: URL { home.appendingPathComponent("sessions.json") }
+    public static var startHistoryFile: URL { home.appendingPathComponent("start-history.json") }
+    /// The VM's logs from failed runs, one folder per session.
+    public static var logsDir: URL { ensure(home.appendingPathComponent("logs", isDirectory: true)) }
 
     /// The repository this binary was built from (development builds and the bundled app alike).
     public static var repositoryRoot: URL {
