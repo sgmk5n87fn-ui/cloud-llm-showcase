@@ -3,9 +3,10 @@
 The Mac app copies this file and a job description (job.json) to the VM over SSH and starts it in the Colab
 kernel with `colab exec`. The agent then
 
-  1. prepares the engine (Strata from a prebuilt engine zip, or vLLM in its own venv; Strata's MTP draft layer is
-     built while the model downloads),
+  1. prepares the engine (Strata from a prebuilt engine zip, vLLM in its own venv, or llama.cpp built from a pinned
+     commit; Strata's MTP draft layer and the llama.cpp build happen while the model downloads),
   2. downloads the model from Hugging Face with several connections (hashing the files Strata's setup would check),
+     keeping the files a recipe names in RAM (/dev/shm) when the disk cannot hold them all,
   3. starts the OpenAI-compatible server on 127.0.0.1 (the Mac reaches it through an SSH port forward),
   4. writes its state to status.json every few seconds, and
   5. releases the VM when the server has been idle too long or the job has run out of time.
@@ -22,6 +23,7 @@ import os
 import re
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import threading
@@ -38,6 +40,7 @@ AGENT_LOG = f"{WORK}/agent.log"
 SERVER_LOG = f"{WORK}/server.log"
 STOP_FLAG = f"{WORK}/stop"
 LOCK_PATH = f"{WORK}/agent.lock"
+HF_TOKEN_FILE = f"{WORK}/hf_token"
 STRATA_ROOT = "/content/Strata"
 STRATA_DATA = "/content/Strata-data"
 STRATA_REPO = "https://github.com/Niko1221/Strata.git"
@@ -45,6 +48,11 @@ STRATA_MTP = f"{STRATA_DATA}/mtp"
 # setup.py checks these families' model files against pinned SHA-256s (FAMILIES[...]["sha256"]), reading them again
 # after the download (~5 minutes for Unsloth's 111 GB on a G4): the agent hashes them as they arrive instead
 STRATA_SHA256_FAMILIES = ("unsloth",)
+# the families Strata's setup loads its experimental speed projection (a refusal-direction vector) for by itself
+STRATA_SPEED_PROJECTION_FAMILIES = ("qwen", "coder")
+LLAMA_ROOT = f"{WORK}/llama.cpp"                # llama-server lives on the disk: /dev/shm is mounted noexec
+LLAMA_BUILD = "/dev/shm/cloudllm-llama-build"   # its source and objects in RAM, as the model files may fill the disk
+RAM_MODELS = "/dev/shm/cloudllm-models"         # the model files a recipe keeps in RAM (download.in_ram)
 HF_ENDPOINT = "https://huggingface.co"
 USER_AGENT = "cloudllm-agent/1"
 
@@ -233,6 +241,19 @@ def hf_headers(token):
     return h
 
 
+def hf_token(job):
+    """The Hugging Face token for gated repositories.  The Mac uploads it over SSH once it is connected: in job.json
+    or as a `colab exec --env` value it would be written into the colab CLI's history on the Mac."""
+    token = job.get("hf_token") or os.environ.get("HF_TOKEN")
+    if token:
+        return token
+    try:
+        with open(HF_TOKEN_FILE, encoding="utf-8") as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
 def hf_file_url(repo, revision, path):
     return f"{HF_ENDPOINT}/{repo}/resolve/{revision}/{urllib.parse.quote(path)}"
 
@@ -271,6 +292,60 @@ def select_files(listing, files=None, include=None, exclude=None):
     if not chosen:
         raise AgentError("no files matched the recipe's include patterns")
     return chosen
+
+
+def ram_files(files, patterns):
+    """The files of a download that the recipe keeps in RAM (download.in_ram, glob patterns like include)."""
+    if not patterns:
+        return []
+    return [(path, size) for path, size in files
+            if any(fnmatch.fnmatch(path, p) or fnmatch.fnmatch(path.rsplit("/", 1)[-1], p) for p in patterns)]
+
+
+def prepare_storage(d, files, status):
+    """Check that the download fits, and point the files the recipe keeps in RAM at /dev/shm: the Downloader writes
+    through the links, and the engine reads them in place.  Colab's /dev/shm is a tmpfs capped at half of RAM, which
+    the agent (root) raises.  Returns the local paths of the files in RAM."""
+    in_ram = ram_files(files, d.get("in_ram"))
+    ram_need = sum(s for _, s in in_ram)
+    disk_need = sum(s for _, s in files) - ram_need
+    free = shutil.disk_usage("/content").free if os.path.isdir("/content") else None
+    margin = d.get("disk_margin_gb", 8) * (1 << 30)
+    if free is not None and disk_need > free - margin:
+        raise AgentError(f"not enough disk: the model needs {fmt_bytes(disk_need)} on it, {fmt_bytes(free)} is free")
+    if not in_ram:
+        return []
+    available = meminfo().get("MemAvailable", 0)
+    reserve = d.get("ram_reserve_gb", 24) * (1 << 30)
+    if ram_need > available - reserve:
+        raise AgentError(f"not enough RAM: {fmt_bytes(ram_need)} of the model goes to RAM, "
+                         f"{fmt_bytes(available)} is available")
+    st = os.statvfs("/dev/shm")
+    want = ram_need + (8 << 30)
+    if st.f_blocks * st.f_frsize < want:
+        r = subprocess.run(["mount", "-o", f"remount,size={want // 1024}k", "/dev/shm"], capture_output=True,
+                           text=True)
+        if r.returncode != 0:
+            raise AgentError(f"could not enlarge /dev/shm: {(r.stdout + r.stderr).strip()}")
+    links = ram_links(d, in_ram)
+    status.log(f"{len(in_ram)} files ({fmt_bytes(ram_need)}) go to RAM, {fmt_bytes(disk_need)} to the disk")
+    return links
+
+
+def ram_links(d, in_ram, ram_dir=RAM_MODELS):
+    """A link at each RAM file's place in the download folder, pointing into ram_dir."""
+    os.makedirs(ram_dir, exist_ok=True)
+    links = []
+    for path, _ in in_ram:
+        link = os.path.join(d["dest"], os.path.basename(path) if d.get("flatten") else path)
+        target = os.path.join(ram_dir, os.path.basename(path))
+        os.makedirs(os.path.dirname(link), exist_ok=True)
+        if not (os.path.islink(link) and os.readlink(link) == target):
+            if os.path.lexists(link):
+                os.unlink(link)
+            os.symlink(target, link)
+        links.append(link)
+    return links
 
 
 def plan_chunks(files, chunk_size):
@@ -466,8 +541,42 @@ def strata_setup_args(job):
         args += ["--api-key", job["api_key"]]
     if a.get("parallel"):
         args += ["--parallel", str(a["parallel"])]
+    if a.get("speed_projection"):
+        args += ["--experimental-speed-projection", "on"]
     args += [str(x) for x in a.get("extra_args", [])]
     return args
+
+
+def allow_speed_projection(setup_py, family):
+    """Let Strata's setup load the experimental speed projection for `family` as well.  Setup offers it only for its
+    own Qwen3.8-Flash-Next files and calls the others untested; the vector acts on the model's residual stream, which
+    other quantizations of the same model (Unsloth's) share."""
+    anchor = 'if family in ("qwen", "coder"):'
+    with open(setup_py, encoding="utf-8") as f:
+        src = f.read()
+    if src.count(anchor) != 1:
+        raise AgentError("setup.py: the speed projection's family check is not where this agent expects it")
+    with open(setup_py, "w", encoding="utf-8") as f:
+        f.write(src.replace(anchor, f'if family in ("qwen", "coder", {family!r}):'))
+
+
+def speed_projection_off_by_default(config_path):
+    """Keep the vector loaded but off unless a request asks for it ("experimental_speed_projection": true, which the
+    Mac's gateway adds for a recipe's -uncensored name).  Setup keeps this "sampling" block when it runs again."""
+    with open(config_path, encoding="utf-8") as f:
+        cfg = json.load(f)
+    if "--control-vector-scaled" not in cfg.get("args", []):
+        raise AgentError(f"Strata's setup did not load the speed projection ({os.path.basename(config_path)})")
+    cfg.setdefault("sampling", {})["experimental_speed_projection"] = False
+    atomic_write_json(config_path, cfg)
+
+
+def strata_run_config(root=STRATA_ROOT):
+    """The run config setup wrote last (strata-<model>.json at the top of the checkout)."""
+    names = [n for n in os.listdir(root) if n.startswith("strata-") and n.endswith(".json")]
+    if not names:
+        raise AgentError("Strata's setup wrote no run config")
+    return max((os.path.join(root, n) for n in names), key=os.path.getmtime)
 
 
 def strata_requirement_lines(text):
@@ -642,6 +751,10 @@ class Engine:
     def launch(self):
         raise NotImplementedError
 
+    def retry_launch(self):
+        """After the server exited while loading: start it again with other settings and return True, or False."""
+        return False
+
     def activity(self):
         return False, 0, None, {}
 
@@ -761,9 +874,15 @@ class StrataEngine(Engine):
             if self.mtp.is_alive():
                 self.mtp_cancel.set()
                 self.status.log("the MTP draft layer takes too long: setup builds it")
+        a = strata_options(self.job)
+        if a.get("speed_projection") and a["family"] not in STRATA_SPEED_PROJECTION_FAMILIES:
+            allow_speed_projection(f"{STRATA_ROOT}/setup.py", a["family"])
         env = dict(os.environ, PYTHONUNBUFFERED="1")
         run_logged([f"{STRATA_ROOT}/.venv/bin/python", *strata_setup_args(self.job)], self.status,
                    cwd=STRATA_ROOT, env=env, timeout=90 * 60, label="setup")
+        if a.get("speed_projection"):
+            speed_projection_off_by_default(strata_run_config())
+            self.status.log("experimental speed projection loaded, off unless a request turns it on")
 
     def launch(self):
         env = dict(os.environ, STRATA_EXECV="1", PYTHONUNBUFFERED="1")
@@ -796,8 +915,8 @@ class VLLMEngine(Engine):
         env = dict(os.environ, PYTHONUNBUFFERED="1")
         env.update({k: str(v) for k, v in self.job["vllm"].get("env", {}).items()})
         env.update({k: str(v) for k, v in self.job.get("gpu_settings", {}).get("vllm", {}).get("env", {}).items()})
-        if self.job.get("hf_token"):
-            env["HF_TOKEN"] = self.job["hf_token"]
+        if hf_token(self.job):
+            env["HF_TOKEN"] = hf_token(self.job)
         self.launch_process([f"{self.venv()}/bin/vllm", *vllm_serve_args(self.job, self.job["download"]["dest"])],
                             env=env)
 
@@ -810,7 +929,238 @@ class VLLMEngine(Engine):
         return busy, work, None, metrics
 
 
-ENGINES = {"strata": StrataEngine, "vllm": VLLMEngine}
+# llama.cpp fixes not in a recipe's commit yet: name -> (file, anchor, text inserted before the anchor)
+LLAMACPP_PATCHES = {
+    # the deepseek41 PR writes the Engram rows straight into a GPU buffer in set_input, while the previous ubatch's
+    # graph may still be reading that buffer; llama.cpp synchronizes there only with pipeline parallelism
+    "sync-before-set-inputs": ("src/llama-context.cpp",
+                               "        res->set_inputs(&ubatch);\n\n        //LLAMA_LOG_INFO(\"graph set inputs time",
+                               "        ggml_backend_sched_synchronize(sched.get());\n"),
+}
+GGUF_SCALAR_SIZES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+OUT_OF_MEMORY = re.compile(r"out of memory|cudaMalloc failed|failed to allocate|unable to allocate", re.I)
+
+
+def apply_llamacpp_patch(root, name):
+    path, anchor, insert = LLAMACPP_PATCHES[name]
+    p = os.path.join(root, path)
+    with open(p, encoding="utf-8") as f:
+        src = f.read()
+    if src.count(anchor) != 1:
+        raise AgentError(f"llama.cpp patch {name}: its anchor is not in {path} exactly once")
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(src.replace(anchor, insert + anchor))
+
+
+def build_llamacpp(cfg, status, root=LLAMA_ROOT, build=LLAMA_BUILD):
+    """llama-server from the recipe's commit (static, for the recipe's CUDA architectures); about 3 minutes on a G4,
+    while the model downloads.  The compiler's output goes to llama-build.log, its tail into the error."""
+    shutil.rmtree(build, ignore_errors=True)
+    os.makedirs(f"{build}/src")
+    url = f"https://codeload.github.com/{cfg['source']}/tar.gz/{cfg['commit']}"
+    status.log(f"building llama.cpp {cfg['commit'][:7]} from {cfg['source']}")
+    log_path = f"{WORK}/llama-build.log"
+    env = dict(os.environ, CUDACXX="/usr/local/cuda/bin/nvcc",
+               PATH="/usr/local/cuda/bin:" + os.environ.get("PATH", ""))
+
+    def step(cmd, timeout):
+        with open(log_path, "ab") as log:
+            log.write(f"$ {' '.join(cmd)}\n".encode())
+            log.flush()
+            r = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, env=env, timeout=timeout)
+        if r.returncode != 0:
+            with open(log_path, "rb") as f:
+                tail = f.read()[-1500:].decode(errors="replace")
+            raise AgentError(f"llama.cpp build failed ({cmd[0]}): {tail}")
+
+    step(["bash", "-o", "pipefail", "-c", f"curl -sSLf {url} | tar xz -C {build}/src --strip-components=1"], 600)
+    for name in cfg.get("patches", []):
+        apply_llamacpp_patch(f"{build}/src", name)
+    step(["cmake", "-S", f"{build}/src", "-B", f"{build}/out", "-DCMAKE_BUILD_TYPE=Release", "-DGGML_CUDA=ON",
+          f"-DCMAKE_CUDA_ARCHITECTURES={cfg.get('cuda_architectures', '120')}", "-DGGML_NATIVE=ON",
+          "-DBUILD_SHARED_LIBS=OFF", "-DLLAMA_CURL=OFF", "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_EXAMPLES=OFF"], 600)
+    step(["cmake", "--build", f"{build}/out", "-j", str(max(4, (os.cpu_count() or 8) - 4)),
+          "--target", "llama-server"], 3600)
+    os.makedirs(root, exist_ok=True)
+    shutil.copy2(f"{build}/out/bin/llama-server", f"{root}/llama-server")
+    shutil.rmtree(build, ignore_errors=True)
+
+
+def gguf_tensor_sizes(path):
+    """[(tensor name, bytes)] of one GGUF file from its header; a tensor's size is the gap to the next offset."""
+    with open(path, "rb") as f:
+        def u32():
+            return struct.unpack("<I", f.read(4))[0]
+
+        def u64():
+            return struct.unpack("<Q", f.read(8))[0]
+
+        def string():
+            return f.read(u64()).decode("utf-8", "replace")
+
+        def skip(t):
+            if t == 8:
+                string()
+            elif t == 9:
+                et, n = u32(), u64()
+                if et == 8:
+                    for _ in range(n):
+                        string()
+                else:
+                    f.seek(GGUF_SCALAR_SIZES[et] * n, 1)
+            else:
+                f.seek(GGUF_SCALAR_SIZES[t], 1)
+
+        if f.read(4) != b"GGUF":
+            raise AgentError(f"{path} is not a GGUF file")
+        u32()                                   # version
+        n_tensors, n_kv = u64(), u64()
+        alignment = 32
+        for _ in range(n_kv):
+            key, t = string(), u32()
+            if key == "general.alignment" and t == 4:
+                alignment = u32()
+            else:
+                skip(t)
+        offsets = []
+        for _ in range(n_tensors):
+            name = string()
+            f.seek(8 * u32(), 1)                # dimensions
+            u32()                               # type
+            offsets.append((u64(), name))
+        data_start = (f.tell() + alignment - 1) // alignment * alignment
+    end = os.path.getsize(path) - data_start
+    offsets.sort()
+    return [(name, (offsets[i + 1][0] if i + 1 < len(offsets) else end) - off)
+            for i, (off, name) in enumerate(offsets)]
+
+
+def plan_llamacpp_offload(tensors, gpu_budget, cpu_patterns=(), extra=0):
+    """(-ot arguments, summary): which tensors llama.cpp keeps on the CPU.
+
+    tensors are (name, bytes, in_ram).  The cpu_patterns tensors (DeepSeek's Engram table, read a few rows at a
+    time) always stay on the CPU.  So do the routed experts of every layer with experts in a file in RAM: the CPU
+    computes them where they lie, and the GPU gets what is read from the disk once at load.  When the rest is over
+    gpu_budget, or `extra` asks for it after an out-of-memory load, whole layers' experts move to the CPU, last
+    layer first."""
+    def layer(name):
+        m = re.match(r"blk\.(\d+)\.", name)
+        return int(m.group(1)) if m else None
+
+    def pinned(name):
+        return any(re.search(p, name) for p in cpu_patterns)
+
+    experts = [(n, s, r) for n, s, r in tensors if "_exps" in n and layer(n) is not None]
+    cpu_layers = {layer(n) for n, _, r in experts if r}
+
+    def gpu_bytes():
+        return sum(s for n, s, _ in tensors if not pinned(n) and not ("_exps" in n and layer(n) in cpu_layers))
+
+    movable = sorted({layer(n) for n, _, _ in experts} - cpu_layers, reverse=True)
+    moved = []
+    while movable and (gpu_bytes() > gpu_budget or len(moved) < extra):
+        moved.append(movable.pop(0))
+        cpu_layers.add(moved[-1])
+    ot = [f"{p}=CPU" for p in cpu_patterns]
+    if cpu_layers:
+        ot.append(r"blk\.(" + "|".join(str(n) for n in sorted(cpu_layers)) + r")\.ffn_[a-z_]*_exps[a-z_.]*=CPU")
+    summary = {"cpu_expert_layers": sorted(cpu_layers), "moved_layers": moved, "gpu_gb": round(gpu_bytes() / 1e9, 1),
+               "cpu_experts_gb": round(sum(s for n, s, _ in experts if layer(n) in cpu_layers) / 1e9, 1)}
+    return ot, summary
+
+
+def llamacpp_server_args(job, model, offload):
+    """llama-server's arguments: the first shard (it opens the others beside it), the recipe's own, the placement."""
+    lc, gpu = job["llamacpp"], job.get("gpu_settings", {}).get("llamacpp", {})
+    args = ["-m", model, "--host", "127.0.0.1", "--port", str(job["remote_port"]),
+            "--alias", job["served_model_name"], "-ngl", "999", "--metrics"]
+    args += [str(x) for x in lc.get("args", [])]
+    args += [str(x) for x in gpu.get("args", [])]
+    for o in offload:
+        args += ["-ot", o]
+    if job.get("api_key"):
+        args += ["--api-key", job["api_key"]]
+    return args
+
+
+def llamacpp_activity(metrics):
+    """(busy, work_counter) from llama-server's /metrics."""
+    busy = metrics.get("llamacpp:requests_processing", 0) + metrics.get("llamacpp:requests_deferred", 0) > 0
+    work = (metrics.get("llamacpp:prompt_tokens_total", 0) + metrics.get("llamacpp:prompt_tokens_cached_total", 0)
+            + metrics.get("llamacpp:tokens_predicted_total", 0) + metrics.get("llamacpp:n_decode_total", 0))
+    return busy, work
+
+
+def gpu_free_bytes():
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=10).stdout.split()
+        return int(out[0]) << 20
+    except (OSError, IndexError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+class LlamaCppEngine(Engine):
+    name = "llama.cpp"
+
+    def __init__(self, job, status):
+        super().__init__(job, status)
+        self.model, self.tensors = None, []
+        self.extra = 0                       # layers' experts moved to the CPU after out-of-memory loads
+
+    def exe(self):
+        return f"{LLAMA_ROOT}/llama-server"
+
+    def wants_sha256(self):
+        return True
+
+    def prepare(self):
+        if not os.path.exists(self.exe()):
+            t0 = now()
+            build_llamacpp(self.job["llamacpp"], self.status)
+            self.status.log(f"llama-server built in {now() - t0:.0f} s")
+
+    def install(self, files, verified=None):
+        ggufs = sorted(p for p in files if p.endswith(".gguf"))
+        if not ggufs:
+            raise AgentError("the download has no GGUF file")
+        self.model = next((p for p in ggufs if re.search(r"-00001-of-\d{5}\.gguf$", p)), ggufs[0])
+        self.tensors = [(n, s, os.path.realpath(p).startswith(RAM_MODELS + "/"))
+                        for p in ggufs for n, s in gguf_tensor_sizes(p)]
+
+    def launch(self):
+        lc = self.job["llamacpp"]
+        free = gpu_free_bytes()
+        budget = free - int(lc.get("gpu_reserve_gb", 10) * 1e9) if free else float("inf")
+        offload, summary = plan_llamacpp_offload(self.tensors, budget, lc.get("cpu_tensors", []), self.extra)
+        self.status.log(f"placement: {json.dumps(summary)}")
+        self.launch_process([self.exe(), *llamacpp_server_args(self.job, self.model, offload)])
+
+    def retry_launch(self):
+        try:
+            with open(SERVER_LOG, "rb") as f:
+                f.seek(max(0, os.path.getsize(SERVER_LOG) - 8192))
+                tail = f.read().decode(errors="replace")
+        except OSError:
+            return False
+        if self.extra >= 4 or not OUT_OF_MEMORY.search(tail):
+            return False
+        self.extra += 2
+        self.status.log(f"llama-server ran out of memory while loading: {self.extra} more layers' experts go to "
+                        "the CPU")
+        self.launch()
+        return True
+
+    def activity(self):
+        code, body = http_get(self.base() + "/metrics", timeout=5, headers=self.auth())
+        m = parse_prometheus(body.decode(errors="replace"))
+        busy, work = llamacpp_activity(m)
+        metrics = {"prompt_per_second": m.get("llamacpp:prompt_tokens_seconds"),
+                   "predicted_per_second": m.get("llamacpp:predicted_tokens_seconds")}
+        return busy, work, None, metrics
+
+
+ENGINES = {"strata": StrataEngine, "vllm": VLLMEngine, "llamacpp": LlamaCppEngine}
 
 
 # ---------------------------------------------------------------------------------------------------- VM
@@ -834,7 +1184,8 @@ def gpu_snapshot():
             "mem_total_mib": num(parts[3]), "temp_c": num(parts[4]), "power_w": num(parts[5])}
 
 
-def host_snapshot():
+def meminfo():
+    """/proc/meminfo in bytes ({} where there is none, as on the Mac)."""
     mem = {}
     try:
         with open("/proc/meminfo") as f:
@@ -843,6 +1194,11 @@ def host_snapshot():
                 mem[k] = int(v.split()[0]) * 1024
     except OSError:
         pass
+    return mem
+
+
+def host_snapshot():
+    mem = meminfo()
     du = shutil.disk_usage("/content") if os.path.isdir("/content") else shutil.disk_usage("/")
     return {"ram_total_gb": round(mem.get("MemTotal", 0) / 1e9, 1),
             "ram_available_gb": round(mem.get("MemAvailable", 0) / 1e9, 1),
@@ -929,15 +1285,20 @@ def run_job(job, status):
 
         d = job["download"]
         status.phase("downloading", d["repo"])
-        listing, lfs = hf_list_files(d["repo"], d.get("revision", "main"), job.get("hf_token"))
+        if d.get("auth") and not hf_token(job):
+            status.log("waiting for the Hugging Face token from the Mac")
+            deadline = now() + d.get("token_wait_minutes", 10) * 60
+            while not hf_token(job):
+                if now() > deadline:
+                    raise AgentError("the Hugging Face token did not arrive from the Mac")
+                time.sleep(1)
+        token = hf_token(job)
+        listing, lfs = hf_list_files(d["repo"], d.get("revision", "main"), token)
         files = select_files(listing, d.get("files"), d.get("include"), d.get("exclude"))
         status.log(f"{len(files)} files, {fmt_bytes(sum(s for _, s in files))}")
-        free = shutil.disk_usage("/content").free if os.path.isdir("/content") else None
-        need = sum(s for _, s in files)
-        if free is not None and need > free - (8 << 30):
-            raise AgentError(f"not enough disk: the model needs {fmt_bytes(need)}, {fmt_bytes(free)} is free")
+        prepare_storage(d, files, status)
         sha256s = {p: lfs[p] for p, _ in files if p in lfs} if engine.wants_sha256() else {}
-        dl = Downloader(d["repo"], d.get("revision", "main"), files, d["dest"], token=job.get("hf_token"),
+        dl = Downloader(d["repo"], d.get("revision", "main"), files, d["dest"], token=token,
                         connections=d.get("connections", 8), flatten=d.get("flatten", False), status=status,
                         sha256s=sha256s)
         paths = dl.run()
@@ -956,6 +1317,9 @@ def run_job(job, status):
         deadline = now() + job.get("load_timeout_minutes", 30) * 60
         while not engine.healthy():
             if engine.proc is not None and engine.proc.poll() is not None:
+                if engine.retry_launch():
+                    deadline = now() + job.get("load_timeout_minutes", 30) * 60
+                    continue
                 raise AgentError(f"the server exited while loading (code {engine.proc.returncode}); "
                                  "see server.log")
             if now() > deadline:

@@ -119,13 +119,19 @@ public actor SessionRunner {
     public func start(preferredGPU: String? = nil) async {
         if snap.stage.isActive { return }
         resetRun()
-        if !localPortIsFree(recipe.localPort) {
+        // active from here: a second start (a client retrying its request) must not run beside this one while it waits
+        set(.allocating)
+        if !(await waitForFreePort(recipe.localPort, timeout: 20)) {
             fail("このMacのポート\(recipe.localPort)が使用中です。同じポートのレシピやアプリが動いていないか確認してください")
             return
         }
         if recipe.engine == "strata", let zip = recipe.engineZip,
            Paths.findEngineZip(named: zip, custom: settings.engineCacheDir) == nil {
             fail("Strataのエンジン（\(zip)）が見つかりません。engine-cacheフォルダを確認してください")
+            return
+        }
+        if recipe.needsHFToken && HuggingFaceToken.load() == nil {
+            fail("このモデルにはHugging Faceのトークンが要ります。ターミナルで hf auth login を実行してから起動してください")
             return
         }
         var options = recipe.gpuOptions
@@ -181,6 +187,9 @@ public actor SessionRunner {
                     throw CloudLLMError("エージェントが動き出しませんでした（colab execの出力: \(execTail.suffix(4).joined(separator: " / "))）")
                 }
                 agentSeen = true
+            }
+            if recipe.needsHFToken, let link {
+                try await uploadToken(over: link)
             }
             if recipe.engine == "strata", let zip = recipe.engineZip, let link {
                 set(.uploading)
@@ -251,6 +260,16 @@ public actor SessionRunner {
         let t0 = Date()
         try await link.upload(local, to: "\(JobBuilder.remoteDir)/\(zip)", timeout: 1800)
         event("エンジンを送りました（\(Format.duration(Date().timeIntervalSince(t0)))）")
+    }
+
+    /// The Hugging Face token for a gated repository, over SSH: in job.json or as a `colab exec --env` value it would
+    /// be written into the colab CLI's history on this Mac. The agent waits for it before the download.
+    private func uploadToken(over link: SSHLink) async throws {
+        guard let token = HuggingFaceToken.load() else {
+            throw CloudLLMError("Hugging Faceのトークンが見つかりません（hf auth login）")
+        }
+        try await link.upload(data: Data(token.utf8), to: "\(JobBuilder.remoteDir)/hf_token")
+        event("Hugging Faceのトークンを送りました")
     }
 
     /// Start the agent and wait for its first line before any other colab CLI process runs: a `colab exec` on a new

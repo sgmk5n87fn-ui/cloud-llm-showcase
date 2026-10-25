@@ -27,7 +27,12 @@
     "family": "qwen",
     "model": "IQ2_XS",
     "context": 65536,
-    "vision": "no"
+    "vision": "no",
+    "speed_projection": true
   },
+  "variants": [
+    {"id": "qwen38-strata-light-uncensored", "label": "拒否少なめ",
+     "request": {"experimental_speed_projection": true}}
+  ],
   "load_timeout_minutes": 40
 }

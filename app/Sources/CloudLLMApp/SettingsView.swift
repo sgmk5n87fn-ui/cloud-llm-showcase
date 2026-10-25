@@ -40,6 +40,11 @@ struct SettingsView: View {
                 Text("高いGPUほど早めに止めます。止めずに待つ費用が、止めて次にまた起動する費用（起動にかかる時間と待つ手間）を超えるあたりが目安です。"
                      + "VMの中で判定するので、Macがスリープしていても止まります。次回の起動から反映されます。")
                     .font(.caption).foregroundStyle(.secondary)
+                let own = model.recipes.compactMap { r in r.autoStopIdleMinutes.map { "\(r.name)は\($0)分" } }
+                if !own.isEmpty {
+                    Text("起動に時間のかかるモデルは、レシピで決めた分数で止めます（\(own.joined(separator: "、"))）。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
             Section("まとめURL") {
                 Toggle("全部のモデルを1つのURLで使う", isOn: $draft.gatewayEnabled)

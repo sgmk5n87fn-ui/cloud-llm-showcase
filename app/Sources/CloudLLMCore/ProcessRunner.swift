@@ -115,4 +115,11 @@ public final class LongProcess: @unchecked Sendable {
     public var isRunning: Bool { process.isRunning }
     public var pid: Int32 { process.processIdentifier }
     public func terminate() { if process.isRunning { process.terminate() } }
+
+    /// Wait up to `timeout` for the process to end; true when it has.
+    public func waitForExit(timeout: TimeInterval) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while process.isRunning && Date() < deadline { try? await Task.sleep(nanoseconds: 50_000_000) }
+        return !process.isRunning
+    }
 }

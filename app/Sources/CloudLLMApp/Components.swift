@@ -123,6 +123,11 @@ struct EndpointCard: View {
         Card(title: "接続先（OpenAI互換API）", systemImage: "network") {
             CopyRow(label: "Base URL", value: viaGateway ? settings.gatewayEndpoint : recipe.endpoint)
             CopyRow(label: "モデル名", value: viaGateway ? recipe.id : recipe.servedModelName)
+            if viaGateway {
+                ForEach(recipe.variants ?? [], id: \.id) { v in
+                    CopyRow(label: v.label, value: v.id)
+                }
+            }
             CopyRow(label: "APIキー", value: (settings.apiKey?.isEmpty == false) ? settings.apiKey! : "（不要。任意の文字列でOK）",
                     copyValue: settings.apiKey ?? "")
             if let a = activity {
@@ -146,7 +151,15 @@ struct EndpointCard: View {
             ? "止まっているときにリクエストが来ると起動します（起動中は503と残り時間を返します）。"
             : "止まっているときのリクエストには503を返します。"
         return "このURLは全部のモデルで共通で、モデル名で切り替わります。アプリが動いている間、このMacの中だけで使えます。\(wake)"
-            + "直接つなぐなら \(recipe.endpoint)（モデル名 \(recipe.servedModelName)、動いている間だけ）。"
+            + "直接つなぐなら \(recipe.endpoint)（モデル名 \(recipe.servedModelName)、動いている間だけ）。" + variantNote
+    }
+
+    /// What the variant names do (only Strata's speed projection so far).
+    private var variantNote: String {
+        guard let v = recipe.variants?.first, v.request["experimental_speed_projection"]?.bool == true else { return "" }
+        return "「\(v.label)」の名前で送ると、Strataの実験的な機能（experimental speed projection、拒否の方向を打ち消すベクトル）を"
+            + "そのリクエストだけオンにします。コードの質は少し落ちるので、ロールプレイ向けです。"
+            + "同じVMでオンとオフを交互に使うと、そのたびに会話を読み直します。"
     }
 }
 

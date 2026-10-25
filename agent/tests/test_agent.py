@@ -257,6 +257,41 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(args[args.index("--parallel") + 1], "2")
         self.assertEqual(args[args.index("--api-key") + 1], "k")
 
+    def test_speed_projection_is_asked_of_setup(self):
+        self.assertNotIn("--experimental-speed-projection", agent.strata_setup_args(self.job()))
+        job = self.job()
+        job["strata"]["speed_projection"] = True
+        args = agent.strata_setup_args(job)
+        self.assertEqual(args[args.index("--experimental-speed-projection") + 1], "on")
+
+    def test_speed_projection_for_another_family(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "setup.py")
+            with open(p, "w") as f:
+                f.write('    if family in ("qwen", "coder"):                   # the Coder\n        pass\n')
+            agent.allow_speed_projection(p, "unsloth")
+            with open(p) as f:
+                self.assertIn("if family in (\"qwen\", \"coder\", 'unsloth'):", f.read())
+            with self.assertRaises(agent.AgentError):          # the check is not there any more
+                agent.allow_speed_projection(p, "unsloth")
+
+    def test_speed_projection_off_by_default(self):
+        with tempfile.TemporaryDirectory() as d:
+            old, new = os.path.join(d, "strata-a.json"), os.path.join(d, "strata-iq2_xs.json")
+            with open(old, "w") as f:
+                json.dump({"args": []}, f)
+            os.utime(old, (1, 1))
+            with open(new, "w") as f:
+                json.dump({"args": ["--control-vector-scaled", "v.gguf:1.0"], "sampling": {"temperature": 0.6}}, f)
+            self.assertEqual(agent.strata_run_config(d), new)
+            agent.speed_projection_off_by_default(new)
+            with open(new) as f:
+                cfg = json.load(f)
+            self.assertEqual(cfg["sampling"], {"temperature": 0.6, "experimental_speed_projection": False})
+            self.assertEqual(cfg["args"][0], "--control-vector-scaled")
+            with self.assertRaises(agent.AgentError):          # setup left it out
+                agent.speed_projection_off_by_default(old)
+
     def test_vllm_serve_args(self):
         args = agent.vllm_serve_args(self.job(gpu_settings={"vllm": {"args": ["--kv-cache-dtype", "fp8"]}}),
                                      "/content/models/gemma")
@@ -264,6 +299,159 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(args[args.index("--served-model-name") + 1], "qwen3.8")
         self.assertEqual(args[args.index("--port") + 1], "8081")
         self.assertEqual(args[-2:], ["--kv-cache-dtype", "fp8"])
+
+
+class RamPlacementTest(unittest.TestCase):
+    FILES = [("Mix/m-00001-of-00004.gguf", 10), ("Mix/m-00002-of-00004.gguf", 20),
+             ("Mix/m-00003-of-00004.gguf", 30), ("Mix/m-00004-of-00004.gguf", 40)]
+
+    def test_patterns_match_names_or_paths(self):
+        self.assertEqual(agent.ram_files(self.FILES, ["*-00002-of-*", "Mix/m-00004-of-00004.gguf"]),
+                         [self.FILES[1], self.FILES[3]])
+        self.assertEqual(agent.ram_files(self.FILES, None), [])
+
+    def test_links_point_into_ram_and_are_reused(self):
+        with tempfile.TemporaryDirectory() as d:
+            dl = {"dest": os.path.join(d, "models")}
+            ram = os.path.join(d, "shm")
+            links = agent.ram_links(dl, self.FILES[2:3], ram)
+            self.assertEqual(links, [os.path.join(d, "models", "Mix", "m-00003-of-00004.gguf")])
+            self.assertEqual(os.readlink(links[0]), os.path.join(ram, "m-00003-of-00004.gguf"))
+            with open(links[0], "wb") as f:        # the downloader writes through the link
+                f.write(b"x")
+            self.assertTrue(os.path.exists(os.path.join(ram, "m-00003-of-00004.gguf")))
+            self.assertEqual(agent.ram_links(dl, self.FILES[2:3], ram), links)
+
+
+def gguf_bytes(kvs, tensors, alignment=32):
+    """A GGUF file: kvs [(key, type, value)], tensors [(name, offset)], then enough data after the last offset."""
+    import struct
+
+    def s(x):
+        b = x.encode()
+        return struct.pack("<Q", len(b)) + b
+
+    out = b"GGUF" + struct.pack("<I", 3) + struct.pack("<QQ", len(tensors), len(kvs))
+    for key, t, value in kvs:
+        out += s(key) + struct.pack("<I", t)
+        if t == 8:
+            out += s(value)
+        elif t == 9:
+            out += struct.pack("<IQ", 8, len(value)) + b"".join(s(v) for v in value)
+        elif t == 4:
+            out += struct.pack("<I", value)
+    for name, offset in tensors:
+        out += s(name) + struct.pack("<I", 2) + struct.pack("<QQ", 4, 4) + struct.pack("<I", 0)
+        out += struct.pack("<Q", offset)
+    out += b"\0" * ((-len(out)) % alignment)
+    return out
+
+
+class GGUFTest(unittest.TestCase):
+    def test_tensor_sizes_from_offsets(self):
+        data = gguf_bytes([("general.name", 8, "m"), ("tokenizer.ggml.tokens", 9, ["a", "bb"]),
+                           ("general.alignment", 4, 64)],
+                          [("blk.0.ffn_up_exps.weight", 0), ("token_embd.weight", 128), ("output.weight", 192)],
+                          alignment=64)
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "m.gguf")
+            with open(p, "wb") as f:
+                f.write(data + b"\1" * 256)
+            self.assertEqual(agent.gguf_tensor_sizes(p), [("blk.0.ffn_up_exps.weight", 128),
+                                                          ("token_embd.weight", 64), ("output.weight", 64)])
+
+    def test_not_a_gguf(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "x.gguf")
+            with open(p, "wb") as f:
+                f.write(b"nope" + b"\0" * 32)
+            with self.assertRaises(agent.AgentError):
+                agent.gguf_tensor_sizes(p)
+
+
+GB = 10 ** 9
+
+
+class LlamaCppTest(unittest.TestCase):
+    # layers 0-1 have their experts in a RAM file, layers 2-3 on the disk
+    TENSORS = [("per_layer_token_embd.weight", 100 * GB, False), ("token_embd.weight", 1 * GB, False)] + [
+        t for n in range(4) for t in ((f"blk.{n}.attn_q_b.weight", 1 * GB, n < 2),
+                                      (f"blk.{n}.ffn_up_exps.weight", 10 * GB, n < 2),
+                                      (f"blk.{n}.ffn_down_exps.weight", 10 * GB, n < 2),
+                                      (f"blk.{n}.ffn_up_shexp.weight", 1 * GB, n < 2))]
+
+    def plan(self, budget, extra=0):
+        return agent.plan_llamacpp_offload(self.TENSORS, budget * GB, [r"per_layer_token_embd\.weight"], extra)
+
+    def test_ram_layers_and_the_engram_stay_on_the_cpu(self):
+        ot, summary = self.plan(100)
+        self.assertEqual(ot, [r"per_layer_token_embd\.weight=CPU",
+                              r"blk\.(0|1)\.ffn_[a-z_]*_exps[a-z_.]*=CPU"])
+        self.assertEqual(summary["cpu_expert_layers"], [0, 1])
+        self.assertEqual(summary["moved_layers"], [])
+        self.assertEqual(summary["gpu_gb"], 1 + 8 + 40)
+        self.assertEqual(summary["cpu_experts_gb"], 40)
+
+    def test_layers_move_to_the_cpu_when_over_budget_or_asked(self):
+        _, summary = self.plan(40)
+        self.assertEqual(summary["moved_layers"], [3])
+        self.assertEqual(summary["gpu_gb"], 29)
+        _, summary = self.plan(100, extra=2)
+        self.assertEqual(summary["moved_layers"], [3, 2])
+        self.assertEqual(summary["cpu_expert_layers"], [0, 1, 2, 3])
+
+    def test_the_placement_regex_matches_only_experts(self):
+        import re
+        ot, _ = self.plan(100)
+        pattern = ot[1].rsplit("=", 1)[0]
+        self.assertTrue(re.search(pattern, "blk.1.ffn_gate_exps.weight"))
+        self.assertFalse(re.search(pattern, "blk.1.ffn_up_shexp.weight"))
+        self.assertFalse(re.search(pattern, "blk.11.ffn_up_exps.weight"))
+
+    def test_server_args(self):
+        job = {"remote_port": 8083, "served_model_name": "ds", "api_key": "k",
+               "llamacpp": {"args": ["-c", 32768, "--jinja"]},
+               "gpu_settings": {"llamacpp": {"args": ["-t", "24"]}}}
+        args = agent.llamacpp_server_args(job, "/m/a-00001-of-00002.gguf", ["x=CPU", "y=CPU"])
+        self.assertEqual(args[:2], ["-m", "/m/a-00001-of-00002.gguf"])
+        self.assertEqual(args[args.index("--port") + 1], "8083")
+        self.assertEqual(args[args.index("--alias") + 1], "ds")
+        self.assertEqual(args[args.index("-c") + 1], "32768")
+        self.assertEqual(args[args.index("-t") + 1], "24")
+        self.assertEqual([args[i + 1] for i, a in enumerate(args) if a == "-ot"], ["x=CPU", "y=CPU"])
+        self.assertEqual(args[-2:], ["--api-key", "k"])
+
+    def test_activity_from_metrics(self):
+        text = ("# TYPE llamacpp:prompt_tokens_total counter\nllamacpp:prompt_tokens_total 900\n"
+                "llamacpp:prompt_tokens_cached_total 50\nllamacpp:tokens_predicted_total 40\n"
+                "llamacpp:n_decode_total 41\nllamacpp:requests_processing 0\nllamacpp:requests_deferred 1\n")
+        self.assertEqual(agent.llamacpp_activity(agent.parse_prometheus(text)), (True, 900 + 50 + 40 + 41))
+        self.assertEqual(agent.llamacpp_activity({}), (False, 0))
+
+    def test_patch_is_applied_once(self):
+        path, anchor, insert = agent.LLAMACPP_PATCHES["sync-before-set-inputs"]
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "src"))
+            p = os.path.join(d, path)
+            with open(p, "w") as f:
+                f.write("before\n" + anchor + " (ms)\n")
+            agent.apply_llamacpp_patch(d, "sync-before-set-inputs")
+            with open(p) as f:
+                self.assertEqual(f.read(), "before\n" + insert + anchor + " (ms)\n")
+            with open(p, "w") as f:
+                f.write("no anchor here\n")
+            with self.assertRaises(agent.AgentError):
+                agent.apply_llamacpp_patch(d, "sync-before-set-inputs")
+
+    def test_hf_token_from_the_uploaded_file(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {}, clear=True):
+            p = os.path.join(d, "hf_token")
+            with mock.patch.object(agent, "HF_TOKEN_FILE", p):
+                self.assertIsNone(agent.hf_token({}))
+                with open(p, "w") as f:
+                    f.write("hf_abc\n")
+                self.assertEqual(agent.hf_token({}), "hf_abc")
+                self.assertEqual(agent.hf_token({"hf_token": "hf_job"}), "hf_job")
 
 
 class StatusTest(unittest.TestCase):

@@ -34,7 +34,7 @@ public enum JobBuilder {
             "high_mem": .bool(option.highMem),
             "remote_port": .int(recipe.remotePort),
             "served_model_name": .string(recipe.servedModelName),
-            "auto_stop_idle_minutes": .int(settings.idleMinutes(for: option.gpu)),
+            "auto_stop_idle_minutes": .int(recipe.autoStopIdleMinutes ?? settings.idleMinutes(for: option.gpu)),
             "max_hours": .double(max(0, settings.maxHours)),
             "download": recipe.download,
             "load_timeout_minutes": .int(recipe.loadTimeoutMinutes ?? 30),
@@ -50,9 +50,11 @@ public enum JobBuilder {
             job["strata"] = .object(strata)
         }
         if let vllm = recipe.vllm { job["vllm"] = vllm }
+        if let llamacpp = recipe.llamacpp { job["llamacpp"] = llamacpp }
         var gpuSettings: [String: JSONValue] = [:]
         if let s = option.strata { gpuSettings["strata"] = s }
         if let v = option.vllm { gpuSettings["vllm"] = v }
+        if let l = option.llamacpp { gpuSettings["llamacpp"] = l }
         job["gpu_settings"] = .object(gpuSettings)
         if let key = settings.apiKey, !key.isEmpty { job["api_key"] = .string(key) }
         return .object(job)

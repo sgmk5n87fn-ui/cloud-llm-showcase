@@ -10,6 +10,8 @@ Macアプリ（とCLI）でモデルを選んで起動すると、Colab VMの確
 - macOS 14以降、Xcode（Swift 6）
 - [google-colab-cli](https://pypi.org/project/google-colab-cli/)（`uv tool install google-colab-cli`）で認証済みであること
 - Colabの有料プラン（L4 / A100 / G4を使う）とコンピューティングユニット
+- アクセスに同意が要るリポジトリ（gated）のモデルを使うときは、Hugging Faceのページで条件に同意し、このMacで
+  `hf auth login` しておくこと（DeepSeek V4.1 Flash）
 
 ## ビルド
 
@@ -29,7 +31,7 @@ swift run cloudllm list         # 開発中はこちらでも動く
 | 項目 | 値 |
 |---|---|
 | Base URL | `http://127.0.0.1:18080/v1`（まとめURL。全部のモデルで共通） |
-| モデル名 | レシピのID（`qwen38-strata-light`、`qwen38-strata-quality`、`gemma4-31b-quality`） |
+| モデル名 | レシピのID（`qwen38-strata-light`、`qwen38-strata-quality`、`gemma4-31b-quality`、`deepseek41-flash-abliterated`）。Qwenは`-uncensored`を付けた別名も使える（下の「拒否少なめ」） |
 | APIキー | 不要（任意の文字列でよい） |
 
 - 止まっているモデルにリクエストが来ると、アプリがそのモデルを起動する（設定で切れる）。起動中のリクエストには
@@ -52,20 +54,60 @@ cloudllm status                         # 記録中のセッションとColabの
 
 ## レシピ
 
-`recipes/*.json` が1モデル1ファイル。v1に入っているのは次の3つ。
+`recipes/*.json` が1モデル1ファイル。入っているのは次の4つ。
 
 | レシピ（まとめURLでのモデル名） | GPU（左から順に確保を試す） | エンジン | 直接のURL |
 |---|---|---|---|
+| `deepseek41-flash-abliterated` | G4 | llama.cpp（DeepSeek対応PRのビルド、Mix-256G） | `http://127.0.0.1:18083/v1` |
+| `gemma4-31b-quality` | G4 → A100 80GB | vLLM（BF16） | `http://127.0.0.1:18082/v1` |
 | `qwen38-strata-light` | L4 | Strata（IQ2_XS） | `http://127.0.0.1:18081/v1` |
 | `qwen38-strata-quality` | G4 → A100 80GB | Strata（UD-Q4_K_XL） | `http://127.0.0.1:18081/v1` |
-| `gemma4-31b-quality` | G4 → A100 80GB | vLLM（BF16） | `http://127.0.0.1:18082/v1` |
 
-`gpu_options` の各GPUに `strata` / `vllm` の上書き（コンテキスト長やvLLMの引数など）を書ける。
+`gpu_options` の各GPUに `strata` / `vllm` / `llamacpp` の上書き（コンテキスト長やエンジンの引数など）を書ける。
+`auto_stop_idle_minutes` を書いたレシピは、GPUごとの設定ではなくその分数で自動停止する。
+`variants` は、まとめURLでの別名。別名で来たリクエストは同じモデルに届き、`request` の項目が足される。
+
+### Qwenの「拒否少なめ」（`-uncensored`）
+
+Strataの実験的な機能 experimental speed projection を使う。拒否の方向を打ち消す480KBの制御ベクトルで、
+setupの `--experimental-speed-projection on` で読み込む。
+
+- 2つのQwenレシピはこのベクトルを読み込み、既定ではオフにしている（`strata.speed_projection`）。
+  - オフは、Strataの実行設定に `"sampling": {"experimental_speed_projection": false}` を書いて実現している。
+- まとめURLで `qwen38-strata-light-uncensored` / `qwen38-strata-quality-uncensored` を指定すると、
+  そのリクエストだけオンになる（`"experimental_speed_projection": true` を足して送る）。
+  - 直接のURLにつなぐときは、この項目を自分でリクエストに入れる。
+- Strataの測定では、拒否は50回中50回から1回に減る。普通の文章も少し変わる。
+  - 次のトークンの第一候補が入れ替わる位置は10%。
+  - perplexityは、コードで+15%、文書で+2.3%、チャットで+0.4%。
+  - ロールプレイ向けで、コーディングは元の名前のほうがよい。
+- 同じVMでオンとオフを切り替えると、会話のキャッシュを捨てて読み直す。
+- Strataのsetupがこのベクトルを読み込むのは、Strata自身のQwenファイル（`family: qwen`）だけ。
+  - UnslothのUD-Q4_K_XL（品質レシピ）は「未検証」として外される。
+  - 中身は同じQwen3.8-Flash-Nextなので、エージェントがsetupのこの判定にUnslothを足してから実行する。
 GPU名は `colab new --gpu` が受け付けるもの（T4, L4, G4, H100, A100）だけ。ほかの名前はCLIが黙ってA100にするので、
 読み込み時にエラーにしている。
 
 GemmaのA100では、vLLMのfp8 KVキャッシュが使えない（A100のsm_80では非対応で、SM89以上が要る）ため、bf16のままにしている。
 そのぶんコンテキストは32Kにしている（KVキャッシュは55,386トークン分で、64Kは入らない）。
+
+### DeepSeek V4.1 Flash（abliterated）
+
+[orcarouter/DeepSeek-V4.1-Flash-1017-abliterated-GGUF](https://huggingface.co/orcarouter/DeepSeek-V4.1-Flash-1017-abliterated-GGUF)
+のMix-256G（エキスパート約3.4ビット、作者の測定で元モデルと次トークン一致93.7%）。
+
+- ファイル構成：本体5,520億パラメータに、Engramという1,960億パラメータの参照表が付く。ファイルは合計346.5GB。
+  - Engramは110.6GBのファイル1本。1トークンで48行しか読まないので、ディスクに置いて必要な行だけ読む。
+- 置き場所：G4のディスクの空きは207GBしかないので、ファイルを分けて置く。
+  - ディスク（204GB、残り約3GB）：Engramと、GPUに載せる層のファイル
+  - RAM（`/dev/shm`、142GB）：CPUで計算する層のファイル（`download.in_ram`）
+  - CPU側のエキスパートはRAMの上でそのまま計算するので、RAMを二重には使わない（`--no-repack`）。
+  - どの層をCPUに置くかは、エージェントがGGUFのヘッダーから決める（CPU 147GB、GPU 88.6GB）。
+- エンジン：llama.cppはまだDeepSeek V4.1に対応していない。そこで、対応PR（[ggml-org/llama.cpp#30817](https://github.com/ggml-org/llama.cpp/pull/30817)）のコミットを、ダウンロードと並行してVMでビルドする（G4で約3分、ダウンロードの12分に隠れる）。
+  - PRには、前の小バッチの計算が終わる前に、EngramのデータをGPUへ書き込む競合がある。そのため同期を1行足すパッチを当てている。
+- Hugging Faceのトークン：このMacの`hf auth login`のトークンを、SSHがつながってからVMに送る。
+  - `colab exec --env`で渡すと、colab CLIの履歴（`~/.config/colab-cli/`）にコードとして残ってしまうため。
+- 自動停止：起動に約20分（約3CU）かかるので、このレシピだけ45分にしている。
 
 ## 実測
 
@@ -78,6 +120,7 @@ GemmaのA100では、vLLMのfp8 KVキャッシュが使えない（A100のsm_80�
 | Qwen品質 | G4 | 10分19秒 | DL 111GB 5分44秒（SHA-256とMTPの準備はこの間に済む）、セットアップ 19秒、ロード 4分9秒 | 約96 tok/s | 0.9秒 |
 | Gemma 4 31B | A100 80GB | 9分2秒 | GPU確保 1分23秒（混んでいた）、DL 62.6GB 3分、vLLMのロード 4分30秒（torch.compile 94秒を含む） | 約22 tok/s | — |
 | Qwen品質 | A100 80GB | 10分20秒 | DL 111GB 5分16秒、セットアップ 32秒、ロード 4分12秒 | 約80〜92 tok/s | — |
+| DeepSeek V4.1 Flash | G4 | 約20分 | DL 346GB 約12分（llama.cppのビルド約3分はこの間に済む）、ロード 7分45秒 | 約20〜25 tok/s（最初の数回は8〜11） | — |
 
 どの組み合わせでもOpenAI形式のツール呼び出し（`tool_calls`）が返ることを確認済み。Qwen軽量をまとめURLへのリクエストで起動した回は、リクエストから使えるようになるまで6分49秒だった。
 
@@ -91,8 +134,15 @@ GemmaのA100では、vLLMのfp8 KVキャッシュが使えない（A100のsm_80�
 | Qwen品質 | A100 80GB | 27,400トークン | 55.1秒 | 497 tok/s | 0.5秒 | 91.7 tok/s |
 | Gemma 4 31B | A100 80GB | 7,874トークン | 3.6秒 | 2,195 tok/s | 3.6秒 | 23.2 tok/s |
 | Gemma 4 31B | A100 80GB | 22,626トークン | 9.5秒 | 2,376 tok/s | 9.4秒 | 21.8 tok/s |
+| DeepSeek V4.1 Flash | G4 | 9,072トークン | 3分12秒 | 48 tok/s（2回目は323） | 4.1秒 | 約20〜25 tok/s |
+| DeepSeek V4.1 Flash | G4 | 20,220トークン | 3分19秒 | 104 tok/s（2回目は232） | 3.4秒 | 約20〜25 tok/s |
 
 「続きの質問」は、同じシステムプロンプトに前の答えと次の質問を足したもの（エージェントが次に送る形）。
+
+- DeepSeekは、初めて読む文章が遅い。同じ文章でも2回目は約7倍速い。
+  - 遅い原因は計算ではない。文章の言い回しに対応するEngramの行を、ディスクから1行ずつ読むところで時間がかかっている。
+  - 同じキャラクター設定やシステムプロンプトを使い続けるほど、その行がメモリに残って速くなる。
+  - 続きの質問は前半を覚えているので、数秒で返る。書き写しのテスト（16回）では文字化けは出なかった。
 
 - Strata（Qwen）は読み込みが遅い（L4でもA100でも約200〜500 tok/s）。ただし前半を覚えているので、待つのは最初の1回だけになる。
   システムプロンプトが毎回変わる（時刻を入れるなど）と、毎回最初から読み直しになる。
@@ -114,6 +164,9 @@ GemmaのA100では、vLLMのfp8 KVキャッシュが使えない（A100のsm_80�
   そのモデルのポートフォワードに流す（`model` はエンジン側の名前に書き換える）。応答はそのまま流すので、
   ストリーミングもそのまま届く。リクエストでVMが起動するので、ほかのWebサイトから叩かれて課金されないように、
   WebページからのリクエストはこのMacで開いたページ（`Origin` がlocalhost）のものだけ受け付け、`Host` もこのMacの名前に限る。
+- **llama.cppのエンジン**：レシピの`llamacpp.commit`をVMでビルドする（ダウンロードと並行）。
+  - GPUに載せきれないモデルは、`download.in_ram`のファイルをRAMに置く。そのファイルにある層のエキスパートは、CPUで計算する。
+  - 起動時にGPUのメモリが足りなかったら、GPUに載せる層を減らしてやり直す（2回まで）。
 - **VMエージェント**（`agent/cloudllm_agent.py`）：カーネル内で、エンジンの準備、
   Hugging Faceからの並列ダウンロード（Strataのsetupは1本で落とすため、先に並列で落として `--gguf-dir` で渡す）、
   サーバの起動をして、`/content/cloudllm/status.json` に状態を書き続ける。カーネルが動き続けることがセッションの生存維持になる。
@@ -135,3 +188,6 @@ GemmaのA100では、vLLMのfp8 KVキャッシュが使えない（A100のsm_80�
 - まとめURLはアプリが動いている間だけ使える（ウィンドウを閉じてもメニューバーに残る。終了すると使えない）。
 - アプリを終了してもVMは動き続ける（終了時に止めるか聞く）。止め忘れても自動停止が効く。
 - アプリとCLIで同じセッションに同時につながない（ColabはVM1台にSSH1本なので、どちらかの接続が切れる）。
+- DeepSeek V4.1 Flashはまだマージされていないllama.cppのPRで動かしている。
+  - PRの側で、GGUFの形式やテンソルの名前が変わる可能性がある。レシピはコミットを固定しているので、勝手には変わらない。
+  - 標準では考えてから答える（thinking）。止めたいときは、リクエストに`"chat_template_kwargs": {"enable_thinking": false}`を付ける。

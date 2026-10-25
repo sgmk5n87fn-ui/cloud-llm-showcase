@@ -18,8 +18,8 @@ public struct GatewayModel: Sendable, Equatable {
 
 /// Where the gateway sends one request.
 public enum GatewayRoute: Sendable, Equatable {
-    /// To a run's port forward on this Mac, with `model` (the engine's own name) put in the request.
-    case forward(port: Int, model: String)
+    /// To a run's port forward on this Mac, with `model` (the engine's own name) and `fields` put in the request.
+    case forward(port: Int, model: String, fields: [String: JSONValue] = [:])
     /// Nowhere: answer with an OpenAI-style error.
     case refuse(status: Int, code: String, message: String, retryAfter: Int?)
 }
@@ -152,10 +152,11 @@ public final class Gateway: @unchecked Sendable {
         return obj["model"] as? String
     }
 
-    /// The body with its "model" replaced and everything else kept.
-    static func replacingModel(in body: Data, with model: String) -> Data? {
+    /// The body with its "model" replaced, `fields` set, and everything else kept.
+    static func replacingModel(in body: Data, with model: String, adding fields: [String: JSONValue] = [:]) -> Data? {
         guard case .object(var obj)? = try? JSONDecoder().decode(JSONValue.self, from: body) else { return nil }
         obj["model"] = .string(model)
+        obj.merge(fields) { _, new in new }
         let enc = JSONEncoder()
         enc.outputFormatting = [.withoutEscapingSlashes]
         return try? enc.encode(JSONValue.object(obj))
@@ -434,9 +435,12 @@ final class GatewayConnection: @unchecked Sendable {
         switch route {
         case .refuse(let status, let code, let message, let retryAfter):
             respondError(status, code: code, message: message, retryAfter: retryAfter)
-        case .forward(let port, let model):
+        case .forward(let port, let model, let fields):
             var body = body
-            if requested != model, let rewritten = Gateway.replacingModel(in: body, with: model) { body = rewritten }
+            if requested != model || !fields.isEmpty,
+               let rewritten = Gateway.replacingModel(in: body, with: model, adding: fields) {
+                body = rewritten
+            }
             forward(head, body: body, port: port)
         }
     }

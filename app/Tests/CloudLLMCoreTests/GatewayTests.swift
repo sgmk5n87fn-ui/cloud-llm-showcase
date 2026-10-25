@@ -49,6 +49,16 @@ final class GatewayParsingTests: XCTestCase {
         XCTAssertTrue(String(decoding: out, as: UTF8.self).contains("\"temperature\":0.7"))
     }
 
+    func testAVariantsFieldsWinOverTheClients() throws {
+        let body = Data(#"{"model":"qwen38-strata-light-uncensored","experimental_speed_projection":false,"messages":[]}"#.utf8)
+        let out = try XCTUnwrap(Gateway.replacingModel(in: body, with: "qwen3.8-flash-next",
+                                                       adding: ["experimental_speed_projection": .bool(true)]))
+        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: out) as? [String: Any])
+        XCTAssertEqual(obj["model"] as? String, "qwen3.8-flash-next")
+        XCTAssertEqual(obj["experimental_speed_projection"] as? Bool, true)
+        XCTAssertEqual((obj["messages"] as? [Any])?.count, 0)
+    }
+
     func testResponseHeadClosesAndCarriesCORS() {
         let head = Data("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n".utf8)
         let out = String(decoding: Gateway.rewriteResponseHead(head, origin: "http://localhost:5173"), as: UTF8.self)

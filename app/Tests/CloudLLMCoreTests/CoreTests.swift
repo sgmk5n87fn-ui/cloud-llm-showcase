@@ -4,7 +4,8 @@ import XCTest
 final class RecipeTests: XCTestCase {
     func testBundledRecipesLoadAndValidate() throws {
         let recipes = try RecipeStore.load(from: Paths.repositoryRoot.appendingPathComponent("recipes"))
-        XCTAssertEqual(Set(recipes.map(\.id)), ["qwen38-strata-light", "qwen38-strata-quality", "gemma4-31b-quality"])
+        XCTAssertEqual(Set(recipes.map(\.id)), ["qwen38-strata-light", "qwen38-strata-quality", "gemma4-31b-quality",
+                                                "deepseek41-flash-abliterated"])
         for r in recipes {
             XCTAssertTrue(r.validationErrors().isEmpty, "\(r.id): \(r.validationErrors())")
             XCTAssertNotEqual(r.remotePort, 8080, "Colab's own server listens on 8080")
@@ -12,6 +13,56 @@ final class RecipeTests: XCTestCase {
         let quality = try XCTUnwrap(recipes.first { $0.id == "qwen38-strata-quality" })
         XCTAssertEqual(quality.gpuOptions.map(\.id), ["G4", "A100-highmem"])
         XCTAssertEqual(quality.engineZip, "strata-engine-0.1.45-477ac13-cuda13.0-sm80-89-90-120.zip")
+        XCTAssertFalse(quality.needsHFToken)
+        let deepseek = try XCTUnwrap(recipes.first { $0.id == "deepseek41-flash-abliterated" })
+        XCTAssertEqual(deepseek.engineLabel, "llama.cpp")
+        XCTAssertEqual(deepseek.gpuOptions.map(\.id), ["G4"])
+        XCTAssertTrue(deepseek.needsHFToken)
+        XCTAssertEqual(deepseek.autoStopIdleMinutes, 45)
+        XCTAssertEqual(recipes.filter { $0.localPort == deepseek.localPort }.count, 1, "it can run beside the others")
+    }
+
+    func testUncensoredVariantsOfTheStrataRecipes() throws {
+        let recipes = try RecipeStore.load(from: Paths.repositoryRoot.appendingPathComponent("recipes"))
+        for id in ["qwen38-strata-light", "qwen38-strata-quality"] {
+            let r = try XCTUnwrap(recipes.first { $0.id == id })
+            XCTAssertEqual(r.strata?["speed_projection"]?.bool, true)
+            XCTAssertEqual(r.gatewayNames, [id, "\(id)-uncensored"])
+            XCTAssertEqual(r.requestFields(forModel: id), [:])
+            XCTAssertEqual(r.requestFields(forModel: r.servedModelName), [:])
+            XCTAssertEqual(r.requestFields(forModel: "\(id)-uncensored"), ["experimental_speed_projection": .bool(true)])
+            XCTAssertNil(r.requestFields(forModel: "gemma4-31b-quality"))
+        }
+    }
+
+    func testGatewayNamesMustBeUnique() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("recipes-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        func recipe(_ id: String, variant: String) -> String {
+            """
+            {"id": "\(id)", "name": "x", "summary": "", "engine": "vllm", "served_model_name": "m", "local_port": 1,
+             "remote_port": 2, "gpu_options": [{"gpu": "G4"}], "download": {"repo": "a/b", "dest": "/d"},
+             "vllm": {"version": "0.31.0"}, "variants": [{"id": "\(variant)", "label": "v", "request": {"x": true}}]}
+            """
+        }
+        try recipe("a", variant: "a-x").write(to: dir.appendingPathComponent("a.json"), atomically: true, encoding: .utf8)
+        try recipe("b", variant: "b-x").write(to: dir.appendingPathComponent("b.json"), atomically: true, encoding: .utf8)
+        XCTAssertEqual(try RecipeStore.load(from: dir).count, 2)
+        try recipe("b", variant: "a-x").write(to: dir.appendingPathComponent("b.json"), atomically: true, encoding: .utf8)
+        XCTAssertThrowsError(try RecipeStore.load(from: dir)) { error in
+            XCTAssertTrue("\(error.localizedDescription)".contains("a-x: two recipes use this name"))
+        }
+    }
+
+    func testLlamaCppRecipeNeedsItsBlock() throws {
+        let json = """
+        {"id": "x", "name": "x", "summary": "", "engine": "llamacpp", "served_model_name": "m", "local_port": 1,
+         "remote_port": 2, "gpu_options": [{"gpu": "G4"}], "download": {"repo": "a/b", "dest": "/d"},
+         "llamacpp": {"source": "a/llama.cpp"}}
+        """
+        let r = try JSONDecoder().decode(Recipe.self, from: Data(json.utf8))
+        XCTAssertEqual(r.validationErrors(), ["x: a llamacpp recipe needs a llamacpp block with source and commit"])
     }
 
     func testUnknownGPUIsRejected() throws {
@@ -46,6 +97,78 @@ final class JobTests: XCTestCase {
         let text = String(decoding: try JobBuilder.encode(job), as: UTF8.self)
         XCTAssertTrue(text.contains("\"context\" : 131072"), text)
         XCTAssertFalse(text.contains("131072.0"))
+    }
+
+    func testRecipeIdleLimitAndLlamaCppBlock() throws {
+        let recipes = try RecipeStore.load(from: Paths.repositoryRoot.appendingPathComponent("recipes"))
+        let recipe = try XCTUnwrap(recipes.first { $0.id == "deepseek41-flash-abliterated" })
+        var settings = RunSettings()
+        settings.idleMinutesByGPU["G4"] = 10
+        let job = JobBuilder.job(recipe: recipe, option: recipe.gpuOptions[0], settings: settings)
+        XCTAssertEqual(job["auto_stop_idle_minutes"]?.int, 45, "the recipe's own limit wins over the GPU's")
+        XCTAssertEqual(job["engine"]?.string, "llamacpp")
+        XCTAssertEqual(job["llamacpp"]?["commit"]?.string, "b72050d03ae14bb3cb5138ecefab3f3f65157d31")
+        XCTAssertEqual(job["download"]?["auth"]?.bool, true)
+        XCTAssertNil(job["hf_token"], "the token goes over SSH, not in job.json")
+    }
+}
+
+final class PortTests: XCTestCase {
+    /// A listener on a free port of 127.0.0.1: (socket, port).
+    private func listener() throws -> (Int32, Int) {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let ok = withUnsafeMutablePointer(to: &addr) { p in
+            p.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, len) == 0 && Darwin.listen(fd, 1) == 0 && Darwin.getsockname(fd, $0, &len) == 0
+            }
+        }
+        XCTAssertTrue(ok)
+        return (fd, Int(UInt16(bigEndian: addr.sin_port)))
+    }
+
+    func testWaitsForAClosingListener() async throws {
+        let (fd, port) = try listener()
+        XCTAssertFalse(localPortIsFree(port))
+        let busy = await waitForFreePort(port, timeout: 0.5)
+        XCTAssertFalse(busy)
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) { Darwin.close(fd) }
+        let freed = await waitForFreePort(port, timeout: 5)
+        XCTAssertTrue(freed)
+    }
+
+    func testWaitForExit() async throws {
+        let p = LongProcess("/bin/sleep", ["30"], onLine: { _ in }, onExit: { _ in })
+        try p.start()
+        let early = await p.waitForExit(timeout: 0.2)
+        XCTAssertFalse(early)
+        p.terminate()
+        let ended = await p.waitForExit(timeout: 5)
+        XCTAssertTrue(ended)
+    }
+}
+
+final class HuggingFaceTokenTests: XCTestCase {
+    func testEnvironmentThenHFHomeThenDefault() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("hf-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: home) }
+        XCTAssertNil(HuggingFaceToken.load(environment: [:], home: home))
+
+        let cache = home.appendingPathComponent(".cache/huggingface")
+        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+        try "hf_default\n".write(to: cache.appendingPathComponent("token"), atomically: true, encoding: .utf8)
+        XCTAssertEqual(HuggingFaceToken.load(environment: [:], home: home), "hf_default")
+
+        let custom = home.appendingPathComponent("custom")
+        try FileManager.default.createDirectory(at: custom, withIntermediateDirectories: true)
+        try "hf_custom".write(to: custom.appendingPathComponent("token"), atomically: true, encoding: .utf8)
+        XCTAssertEqual(HuggingFaceToken.load(environment: ["HF_HOME": custom.path], home: home), "hf_custom")
+        XCTAssertEqual(HuggingFaceToken.load(environment: ["HF_TOKEN": " hf_env ", "HF_HOME": custom.path], home: home),
+                       "hf_env")
     }
 }
 

@@ -182,19 +182,24 @@ final class AppModel: ObservableObject {
     }
 
     func gatewayModels() -> [GatewayModel] {
-        sessions.map { GatewayModel(id: $0.recipe.id, name: $0.recipe.name, state: $0.gatewayState) }
+        sessions.flatMap { vm in
+            [GatewayModel(id: vm.recipe.id, name: vm.recipe.name, state: vm.gatewayState)]
+                + (vm.recipe.variants ?? []).map {
+                    GatewayModel(id: $0.id, name: "\(vm.recipe.name)・\($0.label)", state: vm.gatewayState)
+                }
+        }
     }
 
-    /// Which run a request's "model" goes to: a recipe's id, or the engine's own name for it.
+    /// Which run a request's "model" goes to: a recipe's id or one of its variants', or the engine's own name for it.
     func gatewayRoute(for requested: String?) -> GatewayRoute {
-        let ids = sessions.map(\.recipe.id).joined(separator: ", ")
+        let ids = sessions.flatMap(\.recipe.gatewayNames).joined(separator: ", ")
         guard let requested, !requested.isEmpty else {
             let ready = sessions.filter { $0.snapshot.isReady }
             if ready.count == 1 { return route(to: ready[0]) }
             return .refuse(status: 400, code: "model_required",
                            message: "\"model\" にモデル名を指定してください（\(ids)）", retryAfter: nil)
         }
-        var matches = sessions.filter { $0.recipe.id == requested }
+        var matches = sessions.filter { $0.recipe.gatewayNames.contains(requested) }
         if matches.isEmpty { matches = sessions.filter { $0.recipe.servedModelName == requested } }
         guard !matches.isEmpty else {
             return .refuse(status: 404, code: "model_not_found",
@@ -202,19 +207,19 @@ final class AppModel: ObservableObject {
         }
         // two recipes can share the engine's name: the one that runs wins
         if let vm = matches.first(where: { $0.snapshot.isReady }) ?? matches.first(where: { $0.snapshot.stage.isActive }) {
-            return route(to: vm)
+            return route(to: vm, fields: vm.recipe.requestFields(forModel: requested) ?? [:])
         }
         guard matches.count == 1 else {
             return .refuse(status: 400, code: "model_ambiguous",
                            message: "\(requested) だと \(matches.map(\.recipe.id).joined(separator: " と ")) のどれか分かりません。レシピのIDで指定してください",
                            retryAfter: nil)
         }
-        return route(to: matches[0])
+        return route(to: matches[0], fields: matches[0].recipe.requestFields(forModel: requested) ?? [:])
     }
 
-    private func route(to vm: SessionViewModel) -> GatewayRoute {
+    private func route(to vm: SessionViewModel, fields: [String: JSONValue] = [:]) -> GatewayRoute {
         let snap = vm.snapshot
-        if snap.isReady { return .forward(port: vm.recipe.localPort, model: vm.recipe.servedModelName) }
+        if snap.isReady { return .forward(port: vm.recipe.localPort, model: vm.recipe.servedModelName, fields: fields) }
         if vm.isStopping {
             return .refuse(status: 503, code: "model_stopping",
                            message: "\(vm.recipe.name)は止めているところです。止まってから送ると、もう一度起動します",

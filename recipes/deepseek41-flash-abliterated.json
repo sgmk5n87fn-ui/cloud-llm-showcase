@@ -1,0 +1,34 @@
+{
+  "id": "deepseek41-flash-abliterated",
+  "name": "DeepSeek V4.1 Flash（abliterated）",
+  "summary": "DeepSeek V4.1 Flash 1017のabliterated版（orcarouterのMix-256G）を、llama.cppのDeepSeek対応PRで動かす。G4専用で、起動に約20分かかる。Hugging Faceへのログインが要る。",
+  "engine": "llamacpp",
+  "served_model_name": "deepseek-v4.1-flash-abliterated",
+  "local_port": 18083,
+  "remote_port": 8083,
+  "auto_stop_idle_minutes": 45,
+  "gpu_options": [
+    {"gpu": "G4", "label": "G4（RTX PRO 6000）", "est_cu_per_hour": 8.9}
+  ],
+  "download": {
+    "repo": "orcarouter/DeepSeek-V4.1-Flash-1017-abliterated-GGUF",
+    "revision": "43fac7992b3d6e750b2e4a52569c1f097c67cd8f",
+    "include": ["Mix-256G/*.gguf"],
+    "dest": "/content/models/deepseek41-mix256g",
+    "connections": 16,
+    "auth": true,
+    "in_ram": ["*-00003-of-00007.gguf", "*-00004-of-00007.gguf", "*-00006-of-00007.gguf"],
+    "disk_margin_gb": 2
+  },
+  "llamacpp": {
+    "source": "danielhanchen/llama.cpp",
+    "commit": "b72050d03ae14bb3cb5138ecefab3f3f65157d31",
+    "cuda_architectures": "120",
+    "patches": ["sync-before-set-inputs"],
+    "cpu_tensors": ["per_layer_token_embd\\.weight"],
+    "gpu_reserve_gb": 10,
+    "args": ["-c", "32768", "-np", "1", "-t", "24", "-tb", "48", "-b", "2048", "-ub", "2048", "--jinja",
+             "--no-reasoning-preserve", "--load-mode", "mmap", "--lazy-mode", "on", "--no-repack"]
+  },
+  "load_timeout_minutes": 40
+}

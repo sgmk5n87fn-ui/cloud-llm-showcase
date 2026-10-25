@@ -109,6 +109,8 @@ public final class SSHLink: @unchecked Sendable {
         return r.stdout.isEmpty ? nil : Data(r.stdout.utf8)
     }
 
+    /// Close the master and wait for its process to end, so its port forwards are free once this returns: a run
+    /// started right after (a client's next request waking the model) binds the same local port.
     public func stopMaster() async {
         _ = try? await ProcessRunner.run(SSHLink.ssh, commonOptions() + ["-O", "exit", SSHLink.host], timeout: 10)
         let m = lock.withLock { () -> LongProcess? in
@@ -116,7 +118,10 @@ public final class SSHLink: @unchecked Sendable {
             master = nil
             return m
         }
-        m?.terminate()
+        if let m {
+            m.terminate()
+            _ = await m.waitForExit(timeout: 5)
+        }
         try? FileManager.default.removeItem(atPath: controlPath)
     }
 }
@@ -126,6 +131,17 @@ func stableHash(_ s: String) -> String {
     var h: UInt32 = 2166136261
     for b in s.utf8 { h = (h ^ UInt32(b)) &* 16777619 }
     return String(format: "%08x", h)
+}
+
+/// Whether `port` on 127.0.0.1 is free, waiting up to `timeout` for a listener that is closing (the port forward of
+/// a run that has just ended).
+public func waitForFreePort(_ port: Int, timeout: TimeInterval) async -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while !localPortIsFree(port) {
+        if Date() >= deadline { return false }
+        try? await Task.sleep(nanoseconds: 250_000_000)
+    }
+    return true
 }
 
 /// Whether a TCP port on 127.0.0.1 can be bound (nothing else listens there).
