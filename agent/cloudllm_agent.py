@@ -929,27 +929,8 @@ class VLLMEngine(Engine):
         return busy, work, None, metrics
 
 
-# llama.cpp fixes not in a recipe's commit yet: name -> (file, anchor, text inserted before the anchor)
-LLAMACPP_PATCHES = {
-    # the deepseek41 PR writes the Engram rows straight into a GPU buffer in set_input, while the previous ubatch's
-    # graph may still be reading that buffer; llama.cpp synchronizes there only with pipeline parallelism
-    "sync-before-set-inputs": ("src/llama-context.cpp",
-                               "        res->set_inputs(&ubatch);\n\n        //LLAMA_LOG_INFO(\"graph set inputs time",
-                               "        ggml_backend_sched_synchronize(sched.get());\n"),
-}
 GGUF_SCALAR_SIZES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
 OUT_OF_MEMORY = re.compile(r"out of memory|cudaMalloc failed|failed to allocate|unable to allocate", re.I)
-
-
-def apply_llamacpp_patch(root, name):
-    path, anchor, insert = LLAMACPP_PATCHES[name]
-    p = os.path.join(root, path)
-    with open(p, encoding="utf-8") as f:
-        src = f.read()
-    if src.count(anchor) != 1:
-        raise AgentError(f"llama.cpp patch {name}: its anchor is not in {path} exactly once")
-    with open(p, "w", encoding="utf-8") as f:
-        f.write(src.replace(anchor, insert + anchor))
 
 
 def build_llamacpp(cfg, status, root=LLAMA_ROOT, build=LLAMA_BUILD):
@@ -974,8 +955,6 @@ def build_llamacpp(cfg, status, root=LLAMA_ROOT, build=LLAMA_BUILD):
             raise AgentError(f"llama.cpp build failed ({cmd[0]}): {tail}")
 
     step(["bash", "-o", "pipefail", "-c", f"curl -sSLf {url} | tar xz -C {build}/src --strip-components=1"], 600)
-    for name in cfg.get("patches", []):
-        apply_llamacpp_patch(f"{build}/src", name)
     step(["cmake", "-S", f"{build}/src", "-B", f"{build}/out", "-DCMAKE_BUILD_TYPE=Release", "-DGGML_CUDA=ON",
           f"-DCMAKE_CUDA_ARCHITECTURES={cfg.get('cuda_architectures', '120')}", "-DGGML_NATIVE=ON",
           "-DBUILD_SHARED_LIBS=OFF", "-DLLAMA_CURL=OFF", "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_EXAMPLES=OFF"], 600)

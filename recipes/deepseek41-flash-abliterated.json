@@ -1,7 +1,7 @@
 {
   "id": "deepseek41-flash-abliterated",
   "name": "DeepSeek V4.1 Flash（abliterated）",
-  "summary": "DeepSeek V4.1 Flash 1017のabliterated版（orcarouterのMix-256G）を、llama.cppのDeepSeek対応PRで動かす。G4専用で、起動に約20分かかる。Hugging Faceへのログインが要る。",
+  "summary": "DeepSeek V4.1 Flash 1017のabliterated版（orcarouterのMix-256G）を、llama.cppで動かす。G4専用で、起動に約20分かかる。Hugging Faceへのログインが要る。",
   "engine": "llamacpp",
   "served_model_name": "deepseek-v4.1-flash-abliterated",
   "local_port": 18083,
@@ -21,10 +21,9 @@
     "disk_margin_gb": 2
   },
   "llamacpp": {
-    "source": "danielhanchen/llama.cpp",
-    "commit": "b72050d03ae14bb3cb5138ecefab3f3f65157d31",
+    "source": "ggml-org/llama.cpp",
+    "commit": "c6fb3b5be2209f6c12339833198190f6f6829581",
     "cuda_architectures": "120",
-    "patches": ["sync-before-set-inputs"],
     "cpu_tensors": ["per_layer_token_embd\\.weight"],
     "gpu_reserve_gb": 10,
     "args": ["-c", "32768", "-np", "1", "-t", "24", "-tb", "48", "-b", "2048", "-ub", "2048", "--jinja",

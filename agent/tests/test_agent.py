@@ -428,21 +428,6 @@ class LlamaCppTest(unittest.TestCase):
         self.assertEqual(agent.llamacpp_activity(agent.parse_prometheus(text)), (True, 900 + 50 + 40 + 41))
         self.assertEqual(agent.llamacpp_activity({}), (False, 0))
 
-    def test_patch_is_applied_once(self):
-        path, anchor, insert = agent.LLAMACPP_PATCHES["sync-before-set-inputs"]
-        with tempfile.TemporaryDirectory() as d:
-            os.makedirs(os.path.join(d, "src"))
-            p = os.path.join(d, path)
-            with open(p, "w") as f:
-                f.write("before\n" + anchor + " (ms)\n")
-            agent.apply_llamacpp_patch(d, "sync-before-set-inputs")
-            with open(p) as f:
-                self.assertEqual(f.read(), "before\n" + insert + anchor + " (ms)\n")
-            with open(p, "w") as f:
-                f.write("no anchor here\n")
-            with self.assertRaises(agent.AgentError):
-                agent.apply_llamacpp_patch(d, "sync-before-set-inputs")
-
     def test_hf_token_from_the_uploaded_file(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {}, clear=True):
             p = os.path.join(d, "hf_token")

@@ -107,7 +107,8 @@ final class JobTests: XCTestCase {
         let job = JobBuilder.job(recipe: recipe, option: recipe.gpuOptions[0], settings: settings)
         XCTAssertEqual(job["auto_stop_idle_minutes"]?.int, 45, "the recipe's own limit wins over the GPU's")
         XCTAssertEqual(job["engine"]?.string, "llamacpp")
-        XCTAssertEqual(job["llamacpp"]?["commit"]?.string, "b72050d03ae14bb3cb5138ecefab3f3f65157d31")
+        XCTAssertEqual(job["llamacpp"]?["source"]?.string, "ggml-org/llama.cpp")
+        XCTAssertEqual(job["llamacpp"]?["commit"]?.string, "c6fb3b5be2209f6c12339833198190f6f6829581")
         XCTAssertEqual(job["download"]?["auth"]?.bool, true)
         XCTAssertNil(job["hf_token"], "the token goes over SSH, not in job.json")
     }
