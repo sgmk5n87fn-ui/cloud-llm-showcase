@@ -1,0 +1,46 @@
+{
+  "id": "swift15-abliterated",
+  "name": "Swift 1.5（IQ3_S・256K）",
+  "summary": "Swift 1.5のabliterated版。G4（RTX PRO 6000 Blackwell）でIQ3_S・INT8 KV・256Kコンテキスト・MTPを使う。",
+  "engine": "strata",
+  "served_model_name": "swift-1.5-abliterated",
+  "local_port": 18084,
+  "remote_port": 8084,
+  "gpu_options": [
+    {"gpu": "G4", "label": "G4（RTX PRO 6000 Blackwell）", "est_cu_per_hour": 8.9}
+  ],
+  "download": {
+    "repo": "SC117/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF",
+    "revision": "3db919a964b1f0ae0d1000ba7be90b3e38b1f7a3",
+    "files": [
+      "Swift-Qwen3.8-Flash-Next-GSQ-RCO-abliterated-IQ3_S-00001-of-00002.gguf",
+      "Swift-Qwen3.8-Flash-Next-GSQ-RCO-abliterated-IQ3_S-00002-of-00002.gguf"
+    ],
+    "dest": "/content/models/swift15-abliterated-iq3_s",
+    "flatten": true,
+    "connections": 12
+  },
+  "strata": {
+    "tag": "v0.2.9",
+    "commit": "c62d5e3a15b40ea51c96aae9e8d36928965f53ab",
+    "engine_package": {
+      "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.9/strata-engine-0.1.55-linux-x86_64-cuda-cuda13.tar.gz",
+      "sha256": "ce86b23b26a4521a1871113057534b8a34c01df0ac7b916adccf9b1c8c068f92",
+      "size": 647149266,
+      "version": "0.1.55",
+      "cuda": 13
+    },
+    "family": "swift",
+    "model": "IQ3_S",
+    "context": 262144,
+    "kv": "int8",
+    "kv_streaming": "off",
+    "parallel": 1,
+    "spec": 4,
+    "ple_io": "ram",
+    "vision": "no",
+    "speed_projection": false,
+    "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0}
+  },
+  "load_timeout_minutes": 40
+}

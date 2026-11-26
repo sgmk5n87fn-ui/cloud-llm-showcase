@@ -5,15 +5,26 @@ final class RecipeTests: XCTestCase {
     func testBundledRecipesLoadAndValidate() throws {
         let recipes = try RecipeStore.load(from: Paths.repositoryRoot.appendingPathComponent("recipes"))
         XCTAssertEqual(Set(recipes.map(\.id)), ["qwen38-strata-light", "qwen38-strata-quality", "gemma4-31b-quality",
-                                                "deepseek41-flash-abliterated"])
+                                                "deepseek41-flash-abliterated", "swift15-abliterated"])
         for r in recipes {
             XCTAssertTrue(r.validationErrors().isEmpty, "\(r.id): \(r.validationErrors())")
             XCTAssertNotEqual(r.remotePort, 8080, "Colab's own server listens on 8080")
         }
         let quality = try XCTUnwrap(recipes.first { $0.id == "qwen38-strata-quality" })
         XCTAssertEqual(quality.gpuOptions.map(\.id), ["G4", "A100-highmem"])
-        XCTAssertEqual(quality.engineZip, "strata-engine-0.1.45-477ac13-cuda13.0-sm80-89-90-120.zip")
+        XCTAssertNil(quality.engineZip, "official packages download on the VM")
+        XCTAssertEqual(quality.strata?["tag"]?.string, "v0.2.9")
+        XCTAssertEqual(quality.strata?["engine_package"]?["version"]?.string, "0.1.55")
+        XCTAssertEqual(quality.gpuOptions.last?.strata?["engine_package"]?["cuda"]?.int, 12)
         XCTAssertFalse(quality.needsHFToken)
+        let swift = try XCTUnwrap(recipes.first { $0.id == "swift15-abliterated" })
+        XCTAssertEqual(swift.gpuOptions.map(\.id), ["G4"])
+        XCTAssertEqual(swift.strata?["context"]?.int, 262144)
+        XCTAssertEqual(swift.strata?["kv"]?.string, "int8")
+        XCTAssertEqual(swift.strata?["kv_streaming"]?.string, "off")
+        XCTAssertEqual(swift.strata?["spec"]?.int, 4)
+        XCTAssertEqual(swift.strata?["speed_projection"]?.bool, false)
+        XCTAssertEqual(recipes.filter { $0.localPort == swift.localPort }.count, 1)
         let deepseek = try XCTUnwrap(recipes.first { $0.id == "deepseek41-flash-abliterated" })
         XCTAssertEqual(deepseek.engineLabel, "llama.cpp")
         XCTAssertEqual(deepseek.gpuOptions.map(\.id), ["G4"])
@@ -89,8 +100,9 @@ final class JobTests: XCTestCase {
         XCTAssertEqual(job["error_grace_minutes"]?.int, 5)
         XCTAssertEqual(job["strata"]?["context"]?.int, 131072)
         XCTAssertEqual(job["gpu_settings"]?["strata"]?["context"]?.int, 65536)
-        XCTAssertEqual(job["strata"]?["engine_zip_remote"]?.string,
-                       "/content/cloudllm/strata-engine-0.1.45-477ac13-cuda13.0-sm80-89-90-120.zip")
+        XCTAssertNil(job["strata"]?["engine_zip_remote"])
+        XCTAssertEqual(job["strata"]?["engine_package"]?["cuda"]?.int, 13)
+        XCTAssertEqual(job["gpu_settings"]?["strata"]?["engine_package"]?["cuda"]?.int, 12)
         XCTAssertNil(job["api_key"])
 
         // integers must stay integers: the agent passes them to argparse as strings

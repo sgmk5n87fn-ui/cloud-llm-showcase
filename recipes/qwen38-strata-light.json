@@ -21,9 +21,15 @@
     "connections": 8
   },
   "strata": {
-    "tag": "v0.1.45",
-    "commit": "477ac13cbe8e582c20484871ce459d20d82df09d",
-    "engine_zip": "strata-engine-0.1.45-477ac13-cuda13.0-sm80-89-90-120.zip",
+    "tag": "v0.2.9",
+    "commit": "c62d5e3a15b40ea51c96aae9e8d36928965f53ab",
+    "engine_package": {
+      "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.9/strata-engine-0.1.55-linux-x86_64-cuda-cuda13.tar.gz",
+      "sha256": "ce86b23b26a4521a1871113057534b8a34c01df0ac7b916adccf9b1c8c068f92",
+      "size": 647149266,
+      "version": "0.1.55",
+      "cuda": 13
+    },
     "family": "qwen",
     "model": "IQ2_XS",
     "context": 65536,

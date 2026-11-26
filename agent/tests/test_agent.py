@@ -5,6 +5,7 @@ import json
 import os
 import pathlib
 import random
+import tarfile
 import tempfile
 import unittest
 from unittest import mock
@@ -190,12 +191,13 @@ class StrataPrepTest(unittest.TestCase):
         self.assertEqual(sources["mtp.fc_hidden.weight.bin"], (repo + "model-00002-of-00131.safetensors", 5000))
         self.assertEqual(sources["mtp.layers.0.mlp.experts.down_proj.bin"][1], 8)
 
-    def test_sha256_only_for_families_setup_checks(self):
+    def test_all_strata_models_are_hashed_during_download(self):
         def strata(family, gpu=None):
             job = {"remote_port": 8081, "strata": {"family": family}, "gpu_settings": {"strata": gpu or {}}}
             return agent.StrataEngine(job, None)
         self.assertTrue(strata("unsloth").wants_sha256())
-        self.assertFalse(strata("qwen").wants_sha256())
+        self.assertTrue(strata("qwen").wants_sha256())
+        self.assertTrue(strata("swift").wants_sha256())
         self.assertTrue(strata("qwen", {"family": "unsloth"}).wants_sha256())
         self.assertFalse(agent.VLLMEngine({"remote_port": 8082}, None).wants_sha256())
 
@@ -251,11 +253,34 @@ class CommandTest(unittest.TestCase):
         self.assertNotIn("--api-key", args)
 
     def test_gpu_settings_override_strata(self):
-        args = agent.strata_setup_args(self.job(gpu_settings={"strata": {"context": 131072, "parallel": 2}},
+        args = agent.strata_setup_args(self.job(gpu_settings={"strata": {"context": 131072, "parallel": 2,
+                                                                      "cuda": 12, "kv": "int8",
+                                                                      "kv_streaming": "off"}},
                                                 api_key="k"))
         self.assertEqual(args[args.index("--context") + 1], "131072")
         self.assertEqual(args[args.index("--parallel") + 1], "2")
         self.assertEqual(args[args.index("--api-key") + 1], "k")
+        self.assertEqual(args[args.index("--cuda") + 1], "12")
+        self.assertEqual(args[args.index("--kv") + 1], "int8")
+        self.assertEqual(args[args.index("--kv-streaming") + 1], "off")
+
+    def test_swift_run_uses_gateway_name_and_keeps_mtp_and_ple_shard(self):
+        job = self.job(served_model_name="swift-1.5-abliterated")
+        job["strata"].update(spec=4, ple_io="ram", sampling={"temperature": 1.0})
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "strata-swift.json")
+            cfg = {"args": ["--mtp", "/mtp/rt", "--spec", "3", "--ple-gguf", "shard1.gguf",
+                            "--ple-io", "direct"], "model_name": "swift-1.5"}
+            pathlib.Path(path).write_text(json.dumps(cfg))
+            agent.configure_strata_run(path, job)
+            got = json.loads(pathlib.Path(path).read_text())
+            self.assertEqual(got["model_name"], "swift-1.5-abliterated")
+            args = got["args"]
+            for flag, value in [("--mtp", "/mtp/rt"), ("--spec", "4"), ("--ple-gguf", "shard1.gguf"),
+                                ("--ple-io", "ram")]:
+                self.assertEqual(args.count(flag), 1)
+                self.assertEqual(args[args.index(flag) + 1], value)
+            self.assertEqual(got["sampling"]["temperature"], 1.0)
 
     def test_speed_projection_is_asked_of_setup(self):
         self.assertNotIn("--experimental-speed-projection", agent.strata_setup_args(self.job()))
@@ -299,6 +324,43 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(args[args.index("--served-model-name") + 1], "qwen3.8")
         self.assertEqual(args[args.index("--port") + 1], "8081")
         self.assertEqual(args[-2:], ["--kv-cache-dtype", "fp8"])
+
+
+class StrataPackageTest(unittest.TestCase):
+    def test_official_package_installs_atomically_and_is_reused(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, work = os.path.join(d, "Strata"), os.path.join(d, "work")
+            os.makedirs(root)
+            archive = os.path.join(d, "engine.tar.gz")
+            contents = {
+                "BUILD.json": json.dumps({"version": "0.1.55", "archs": [89, 120], "source": "release"}).encode(),
+                "engine-component.json": json.dumps({"id": "strata-engine", "version": "0.1.55",
+                    "platform": "linux-x86_64", "backend": "cuda", "entrypoint": "strata",
+                    "variant": "cuda13", "archs": ["sm_89", "sm_120"]}).encode(),
+                "strata": b"executable", "libcudart.so.13": b"runtime",
+            }
+            with tarfile.open(archive, "w:gz") as tar:
+                for name, data in contents.items():
+                    entry = tarfile.TarInfo(name)
+                    entry.size = len(data)
+                    tar.addfile(entry, io.BytesIO(data))
+            package = {"url": "https://example.test/engine.tar.gz", "sha256": "ab" * 32,
+                       "size": os.path.getsize(archive), "version": "0.1.55", "cuda": 13}
+            with mock.patch.object(agent, "Downloader") as downloader:
+                downloader.return_value.run.return_value = [archive]
+                agent.install_strata_package(package, "G4", mock.Mock(), root, work)
+                agent.install_strata_package(package, "G4", mock.Mock(), root, work)
+                self.assertEqual(downloader.call_count, 1)
+                self.assertEqual(downloader.call_args.kwargs["sha256s"], {"engine.tar.gz": package["sha256"]})
+            target = pathlib.Path(root, "engine")
+            self.assertEqual((target / "libcudart.so.13").read_bytes(), b"runtime")
+            self.assertTrue(os.access(target / "strata", os.X_OK))
+            self.assertEqual(json.loads((target / "BUILD.json").read_text())["source"], "prebuilt")
+            self.assertFalse(os.path.exists(archive))
+            with self.assertRaisesRegex(agent.AgentError, "A100"):
+                agent.check_strata_package(str(target), package, "A100")
+            with self.assertRaisesRegex(agent.AgentError, "engine 0.1.54"):
+                agent.check_strata_package(str(target), {**package, "version": "0.1.54"}, "G4")
 
 
 class RamPlacementTest(unittest.TestCase):

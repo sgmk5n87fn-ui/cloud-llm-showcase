@@ -12,7 +12,9 @@ Usage (about 35 minutes on an L4: the engine 10, the image encoder 25):
 
 Build on an L4 (Cascade Lake): the CPU code is compiled with -march=native, and a Cascade Lake build also runs
 on the A100 (Cascade Lake) and G4 (Zen 5) VMs, while a Zen 5 build would not run on the Intel ones.
-To build a newer Strata, change TAG and COMMIT, and the recipes' "engine_zip" names.
+The bundled recipes download official Linux packages; this script is only for custom engine builds.
+To build another Strata, change TAG, COMMIT and ENGINE_VERSION, and set a recipe's "engine_zip" to the output name
+instead of "engine_package".
 """
 import hashlib
 import json
@@ -22,8 +24,9 @@ import subprocess
 import time
 import zipfile
 
-TAG = "v0.1.45"
-COMMIT = "477ac13cbe8e582c20484871ce459d20d82df09d"
+TAG = "v0.2.9"
+COMMIT = "c62d5e3a15b40ea51c96aae9e8d36928965f53ab"
+ENGINE_VERSION = "0.1.55"
 ROOT = "/content/Strata"
 ARCHS = [80, 89, 90, 120]
 CUDAFLAGS = "--threads 2"           # nvcc compiles two of the four archs of a file at once
@@ -200,7 +203,7 @@ try:
         status = "engine build failed"
     else:
         info = inspect_engine()
-        results["engine_only"] = package("strata-engine-0.1.45-477ac13-cuda13.0-sm80-89-90-120.zip",
+        results["engine_only"] = package(f"strata-engine-{ENGINE_VERSION}-{COMMIT[:7]}-cuda13.0-sm80-89-90-120.zip",
                                          {**base, "vision": "none", "times_s": times, "engine": info})
         say(f"engine check: {json.dumps({k: v['cubins'] for k, v in info['files'].items()})} "
             f"version={info['version']!r}")
@@ -211,7 +214,7 @@ try:
             else:
                 info = inspect_engine()
                 results["with_vision"] = package(
-                    "strata-engine-vision-0.1.45-477ac13-cuda13.0-sm80-89-90-120.zip",
+                    f"strata-engine-vision-{ENGINE_VERSION}-{COMMIT[:7]}-cuda13.0-sm80-89-90-120.zip",
                     {**base, "vision": "gpu", "times_s": times, "engine": info})
                 say(f"engine+vision check: {json.dumps({k: v['cubins'] for k, v in info['files'].items()})}")
         else:

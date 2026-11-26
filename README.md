@@ -31,7 +31,7 @@ swift run cloudllm list         # 開発中はこちらでも動く
 | 項目 | 値 |
 |---|---|
 | Base URL | `http://127.0.0.1:18080/v1`（まとめURL。全部のモデルで共通） |
-| モデル名 | レシピのID（`qwen38-strata-light`、`qwen38-strata-quality`、`gemma4-31b-quality`、`deepseek41-flash-abliterated`）。Qwenは`-uncensored`を付けた別名も使える（下の「拒否少なめ」） |
+| モデル名 | レシピのID（`swift15-abliterated`、`qwen38-strata-light`、`qwen38-strata-quality`、`gemma4-31b-quality`、`deepseek41-flash-abliterated`）。Qwenは`-uncensored`を付けた別名も使える（下の「拒否少なめ」） |
 | APIキー | 不要（任意の文字列でよい） |
 
 - 止まっているモデルにリクエストが来ると、アプリがそのモデルを起動する（設定で切れる）。起動中のリクエストには
@@ -46,6 +46,7 @@ CLI（まとめURLはアプリだけが持つので、CLIで起動したモデ�
 ```sh
 cloudllm list
 cloudllm run qwen38-strata-light        # 起動して接続を保つ。Ctrl-Cで停止（--keep でVMを残して抜ける）
+cloudllm run swift15-abliterated        # G4・IQ3_S・256K・INT8 KV・MTP
 cloudllm run gemma4-31b-quality --gpu A100-highmem   # GPUを選ぶ
 cloudllm ping qwen38-strata-light       # 短い質問を送って応答を確認
 cloudllm stop qwen38-strata-light
@@ -54,7 +55,7 @@ cloudllm status                         # 記録中のセッションとColabの
 
 ## レシピ
 
-`recipes/*.json` が1モデル1ファイル。入っているのは次の4つ。
+`recipes/*.json` が1モデル1ファイル。入っているのは次の5つ。
 
 | レシピ（まとめURLでのモデル名） | GPU（左から順に確保を試す） | エンジン | 直接のURL |
 |---|---|---|---|
@@ -62,10 +63,30 @@ cloudllm status                         # 記録中のセッションとColabの
 | `gemma4-31b-quality` | G4 → A100 80GB | vLLM（BF16） | `http://127.0.0.1:18082/v1` |
 | `qwen38-strata-light` | L4 | Strata（IQ2_XS） | `http://127.0.0.1:18081/v1` |
 | `qwen38-strata-quality` | G4 → A100 80GB | Strata（UD-Q4_K_XL） | `http://127.0.0.1:18081/v1` |
+| `swift15-abliterated` | G4 | Strata（IQ3_S・256K・INT8 KV・MTP） | `http://127.0.0.1:18084/v1` |
+
+Strataはv0.2.9のソースと公式エンジン0.1.55に固定。エンジンはColabが公式リリースから取得し、
+レシピに固定したSHA-256・バージョン・対応GPUを確認して使う。MacにエンジンのZIPを用意する必要はない。
+L4/G4はCUDA 13版、Qwen品質レシピのA100はsm_80を含むCUDA 12版を使う。
 
 `gpu_options` の各GPUに `strata` / `vllm` / `llamacpp` の上書き（コンテキスト長やエンジンの引数など）を書ける。
 `auto_stop_idle_minutes` を書いたレシピは、GPUごとの設定ではなくその分数で自動停止する。
 `variants` は、まとめURLでの別名。別名で来たリクエストは同じモデルに届き、`request` の項目が足される。
+
+### Swift 1.5（abliterated）
+
+[SC117/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF](https://huggingface.co/SC117/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF)
+のIQ3_S（2ファイル、合計83.55GB）。G4（RTX PRO 6000 Blackwell）専用。
+
+- 最大コンテキストは262,144トークン（256K）。入力・思考・出力を合わせた上限で、RoPEの拡張はしない。
+- KVはINT8。KV streamingをオフにし、全体をGPUに保持する。参照表（PLE）はRAMに置く。
+- MTPは有効、`spec=4`、同時処理は1件。追加の拒否抑制ベクトルは読み込まない。
+- samplingの初期値はtemperature 1.0 / top_p 0.95 / top_k 20 / min_p 0。リクエストで変更できる。
+- 独立したポートを使うため、既存Qwenとポートが競合しない。画像入力は無効。
+- エンジンとモデルの取得は、ほかのStrataレシピと同様に並列で進む。モデルもダウンロード中にSHA-256を確認する。
+
+`strata.kv`、`kv_streaming`、`parallel`はsetupの設定、`spec`と`ple_io`は生成されたエンジン設定に反映する。
+`sampling`もレシピから設定できる。SwiftのPLEが入っているファイルはStrata自身が検出する。
 
 ### Qwenの「拒否少なめ」（`-uncensored`）
 
@@ -111,7 +132,8 @@ GemmaのA100では、vLLMのfp8 KVキャッシュが使えない（A100のsm_80�
 
 ## 実測
 
-2026-10-18、クリックから「稼働中」まで。
+2026-10-18、クリックから「稼働中」まで。以下のQwenの実測は更新前のStrata 0.1.45によるもの。
+Strata 0.1.55とSwiftのColab実測はまだ行っていない。
 
 | レシピ | GPU | 起動まで | 内訳 | 生成速度 | 最初のトークン |
 |---|---|---|---|---|---|
@@ -178,8 +200,9 @@ GemmaのA100では、vLLMのfp8 KVキャッシュが使えない（A100のsm_80�
   時給の高いGPUほど早く止めたほうが得になる。
 - **失敗したとき**：アプリはエラーを見たらVMのログを保存してすぐ解放する。アプリが見ていないとき（Macのスリープ中など）は、
   エージェントが5分待ってから自分で解放する。
-- **Strataのエンジン**：Linux用のビルド済みエンジンが配布されていないため、`tools/build_strata_engine.py` でColab上で
-  一度ビルドしたzip（sm_80/89/90/120入り）を `engine-cache/` に置き、起動のたびにVMへ送る。zipはgitに入れない（チェックサムだけ）。
+- **Strataのエンジン**：`strata.engine_package` に固定した公式Linuxパッケージを、モデルと並行してColabで取得する。
+  SHA-256とメタデータを確認し、CUDAライブラリごと配置する。A100用のパッケージはGPU設定で上書きする。
+  自前ビルドが必要なら `tools/build_strata_engine.py` を使い、`engine_package` の代わりに従来の `engine_zip` を指定できる。
 - 状態や設定は `~/.cloudllm/`（`settings.json`、`sessions.json`、`start-history.json`、`logs/`、SSH鍵、制御ソケット）。
 
 ## 注意

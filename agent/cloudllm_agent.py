@@ -3,7 +3,7 @@
 The Mac app copies this file and a job description (job.json) to the VM over SSH and starts it in the Colab
 kernel with `colab exec`. The agent then
 
-  1. prepares the engine (Strata from a prebuilt engine zip, vLLM in its own venv, or llama.cpp built from a pinned
+  1. prepares the engine (Strata from a pinned official package, vLLM in its own venv, or llama.cpp built from a pinned
      commit; Strata's MTP draft layer and the llama.cpp build happen while the model downloads),
   2. downloads the model from Hugging Face with several connections (hashing the files Strata's setup would check),
      keeping the files a recipe names in RAM (/dev/shm) when the disk cannot hold them all,
@@ -26,6 +26,7 @@ import signal
 import struct
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 import urllib.error
@@ -45,9 +46,6 @@ STRATA_ROOT = "/content/Strata"
 STRATA_DATA = "/content/Strata-data"
 STRATA_REPO = "https://github.com/Niko1221/Strata.git"
 STRATA_MTP = f"{STRATA_DATA}/mtp"
-# setup.py checks these families' model files against pinned SHA-256s (FAMILIES[...]["sha256"]), reading them again
-# after the download (~5 minutes for Unsloth's 111 GB on a G4): the agent hashes them as they arrive instead
-STRATA_SHA256_FAMILIES = ("unsloth",)
 # the families Strata's setup loads its experimental speed projection (a refusal-direction vector) for by itself
 STRATA_SPEED_PROJECTION_FAMILIES = ("qwen", "coder")
 LLAMA_ROOT = f"{WORK}/llama.cpp"                # llama-server lives on the disk: /dev/shm is mounted noexec
@@ -541,6 +539,9 @@ def strata_setup_args(job):
         args += ["--api-key", job["api_key"]]
     if a.get("parallel"):
         args += ["--parallel", str(a["parallel"])]
+    for key, flag in (("kv", "--kv"), ("kv_streaming", "--kv-streaming"), ("cuda", "--cuda")):
+        if key in a:
+            args += [flag, str(a[key])]
     if a.get("speed_projection"):
         args += ["--experimental-speed-projection", "on"]
     args += [str(x) for x in a.get("extra_args", [])]
@@ -577,6 +578,82 @@ def strata_run_config(root=STRATA_ROOT):
     if not names:
         raise AgentError("Strata's setup wrote no run config")
     return max((os.path.join(root, n) for n in names), key=os.path.getmtime)
+
+
+def configure_strata_run(config_path, job):
+    """The gateway's model name and recipe-specific engine settings, after setup has found the actual GGUFs."""
+    with open(config_path, encoding="utf-8") as f:
+        cfg = json.load(f)
+    cfg["model_name"] = job["served_model_name"]
+    a = strata_options(job)
+    args = cfg["args"]
+    for key, flag in (("spec", "--spec"), ("ple_io", "--ple-io")):
+        if key not in a:
+            continue
+        if flag in args:
+            args[args.index(flag) + 1] = str(a[key])
+        else:
+            args += [flag, str(a[key])]
+    cfg.setdefault("sampling", {}).update(a.get("sampling", {}))
+    atomic_write_json(config_path, cfg)
+
+
+def check_strata_package(folder, package, gpu):
+    """Check the release package's version, layout and native GPU support before setup can use it."""
+    with open(os.path.join(folder, "engine-component.json"), encoding="utf-8") as f:
+        manifest = json.load(f)
+    with open(os.path.join(folder, "BUILD.json"), encoding="utf-8") as f:
+        build = json.load(f)
+    if (manifest.get("id") != "strata-engine" or manifest.get("platform") != "linux-x86_64"
+            or manifest.get("backend") != "cuda" or manifest.get("entrypoint") != "strata"):
+        raise AgentError("the Strata package is not a Linux x86-64 CUDA engine")
+    if manifest.get("version") != package["version"] or build.get("version") != package["version"]:
+        raise AgentError(f"the Strata package is not engine {package['version']}")
+    variant = f"cuda{package['cuda']}"
+    if manifest.get("variant") != variant:
+        raise AgentError(f"the Strata package is not the {variant} build")
+    arch = {"T4": "sm_75", "L4": "sm_89", "G4": "sm_120", "A100": "sm_80", "H100": "sm_90"}.get(gpu)
+    if arch and arch not in manifest.get("archs", []):
+        raise AgentError(f"the Strata package has no native code for {gpu} ({arch})")
+    if not os.path.isfile(os.path.join(folder, "strata")):
+        raise AgentError("the Strata package has no strata executable")
+    return build
+
+
+def install_strata_package(package, gpu, status, root=STRATA_ROOT, work=WORK):
+    """Download the pinned release on the VM, hash it, and install its bundled CUDA libraries beside the engine."""
+    target = os.path.join(root, "engine-cuda12" if package["cuda"] == 12 else "engine")
+    mark = os.path.join(target, ".cloudllm-package.json")
+    if os.path.exists(mark):
+        with open(mark, encoding="utf-8") as f:
+            installed = json.load(f)
+        if installed.get("sha256") == package["sha256"]:
+            check_strata_package(target, package, gpu)
+            status.log(f"Strata engine {package['version']} already installed")
+            return
+    cache = os.path.join(work, "engine-downloads")
+    name = os.path.basename(urllib.parse.urlparse(package["url"]).path)
+    status.log(f"downloading official Strata engine {package['version']} (CUDA {package['cuda']})")
+    paths = Downloader(None, None, [(name, package["size"])], cache, connections=4,
+                       sha256s={name: package["sha256"]}, sources={name: (package["url"], 0)}).run()
+    staging = target + ".partial"
+    shutil.rmtree(staging, ignore_errors=True)
+    os.makedirs(staging, exist_ok=True)
+    try:
+        with tarfile.open(paths[0], "r:gz") as archive:
+            archive.extractall(staging, filter="data")
+        build = check_strata_package(staging, package, gpu)
+        # setup.py recognizes this as a ready-made engine and uses it without rebuilding or following a newer feed.
+        build["source"] = "prebuilt"
+        atomic_write_json(os.path.join(staging, "BUILD.json"), build)
+        os.chmod(os.path.join(staging, "strata"), 0o755)
+        atomic_write_json(os.path.join(staging, ".cloudllm-package.json"), package)
+        shutil.rmtree(target, ignore_errors=True)
+        os.replace(staging, target)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+        os.remove(paths[0])
+    status.log(f"official Strata engine {package['version']} ready (SHA-256 verified, {gpu})")
 
 
 def strata_requirement_lines(text):
@@ -768,10 +845,10 @@ class StrataEngine(Engine):
         self.mtp_cancel = threading.Event()
 
     def wants_sha256(self):
-        return strata_options(self.job)["family"] in STRATA_SHA256_FAMILIES
+        return True
 
     def prepare(self):
-        s = self.job["strata"]
+        s = strata_options(self.job)
         if not os.path.isdir(STRATA_ROOT):
             run_logged(["git", "clone", "--quiet", "--depth", "1", "--branch", s["tag"], STRATA_REPO, STRATA_ROOT],
                        self.status, label="git")
@@ -793,6 +870,9 @@ class StrataEngine(Engine):
         if not os.path.exists(STRATA_MTP):
             self.mtp = threading.Thread(target=self.build_mtp, daemon=True)
             self.mtp.start()
+        if s.get("engine_package"):
+            install_strata_package(s["engine_package"], self.job["gpu"], self.status)
+            return
         z = s.get("engine_zip_remote")
         if z and not os.path.exists(f"{STRATA_ROOT}/engine/strata"):
             # the Mac uploads the zip over SSH after the agent has started (as <zip>.part, renamed when complete)
@@ -880,8 +960,10 @@ class StrataEngine(Engine):
         env = dict(os.environ, PYTHONUNBUFFERED="1")
         run_logged([f"{STRATA_ROOT}/.venv/bin/python", *strata_setup_args(self.job)], self.status,
                    cwd=STRATA_ROOT, env=env, timeout=90 * 60, label="setup")
+        config = strata_run_config()
+        configure_strata_run(config, self.job)
         if a.get("speed_projection"):
-            speed_projection_off_by_default(strata_run_config())
+            speed_projection_off_by_default(config)
             self.status.log("experimental speed projection loaded, off unless a request turns it on")
 
     def launch(self):
