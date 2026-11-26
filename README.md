@@ -1,9 +1,50 @@
 # Cloud LLM
 
-Google ColabのGPUでLLMを動かして、MacからOpenAI互換APIとして使うためのツール。
-Macアプリ（とCLI）でモデルを選んで起動すると、Colab VMの確保、エンジンとモデルの準備、サーバの起動まで自動で進む。
-クライアントは **まとめURL** `http://127.0.0.1:18080/v1` に、モデル名としてレシピのIDを指定してつなぐ。
-チャットアプリやHermesなどのエージェントはこのURLを使う。
+Google ColabのGPUで大きなLLMを動かして、自分のMacから **ローカルのOpenAI互換API** として使うためのmacOSアプリとCLI。
+
+![Cloud LLMの画面。左がモデルの一覧、右が選んだモデルの起動ボタンと接続先](docs/images/app-main.png)
+
+手元に大きなGPUがなくても、アプリでモデルを選んで「起動」を押せば、ColabのGPU（L4 / A100 / G4）の確保から、
+推論エンジンとモデルの準備、サーバの起動、Macへの接続までが自動で進む。
+使えるようになったら、チャットアプリやコーディングエージェント（Hermesなど）を `http://127.0.0.1:18080/v1` につなぐだけで使える。
+
+## できること
+
+- **ワンクリックで起動**：GPUの確保 → エンジンの準備 → モデルのダウンロード → ロードまでを自動で進める。
+  進み具合、GPUの使用率とVRAM、コンピューティングユニット（CU）の消費、ログを画面で見られる。
+- **ひとつのURLで全部のモデル**：まとめURL `http://127.0.0.1:18080/v1` に、モデル名としてレシピのIDを指定する。
+  止まっているモデルは、リクエストが来た時点で起動する。
+- **OpenAI互換API**：チャット、ストリーミング、ツール呼び出し（`tool_calls`）に対応。APIキーは要らない。
+- **CUの無駄づかいを防ぐ**：リクエストのない時間が続いたら、VMを自動で止める。起動に失敗したら、ログを保存してすぐ解放する。
+- **大きなモデルも動く**：ディスクに入りきらないモデルは、ファイルをRAMとディスクに分けて置く（DeepSeek V4.1 Flashは346GB）。
+- **外に公開しない**：APIはこのMacの`127.0.0.1`だけで待ち受け、ColabとはSSHでつなぐ。公開URLは作らない。
+
+## 全体の流れ
+
+```mermaid
+flowchart LR
+  subgraph mac["Mac"]
+    client["チャットアプリ・エージェント"] -->|"OpenAI互換API"| gw["まとめURL<br/>127.0.0.1:18080"]
+    app["Cloud LLMアプリ・CLI"] --- gw
+  end
+  subgraph colab["Google Colab（GPUのVM）"]
+    agent["エージェント"] --> engine["推論エンジン<br/>Strata・vLLM・llama.cpp"]
+  end
+  hf[("Hugging Face")] -->|"モデル"| agent
+  app -->|"colab CLIでVMを確保・停止"| agent
+  gw -->|"SSHのポート転送"| engine
+```
+
+## 入っているモデル
+
+| モデル | エンジン | GPU |
+|---|---|---|
+| Qwen3.8 Flash Next（軽量・品質） | Strata | L4 / G4 / A100 |
+| Gemma 4 31B | vLLM | G4 / A100 |
+| DeepSeek V4.1 Flash（abliterated） | llama.cpp | G4 |
+| Swift 1.5（abliterated、256K） | Strata | G4 |
+
+モデルは `recipes/*.json` に1ファイルずつ書いてあり、ファイルを足せば増やせる（詳しくは下の「レシピ」）。
 
 ## 必要なもの
 
@@ -213,3 +254,7 @@ Strata 0.1.55とSwiftのColab実測はまだ行っていない。
 - アプリを終了してもVMは動き続ける（終了時に止めるか聞く）。止め忘れても自動停止が効く。
 - アプリとCLIで同じセッションに同時につながない（ColabはVM1台にSSH1本なので、どちらかの接続が切れる）。
 - DeepSeek V4.1 Flashは、標準では考えてから答える（thinking）。止めたいときは、リクエストに`"chat_template_kwargs": {"enable_thinking": false}`を付ける。
+
+## 作者
+
+コードと文書は、Claude（AnthropicのAI）が書いた。
